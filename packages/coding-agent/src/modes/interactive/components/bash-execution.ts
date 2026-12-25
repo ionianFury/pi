@@ -19,9 +19,17 @@ import { truncateToVisualLines } from "./visual-truncate.ts";
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
 
+// UTF-16 code units of output kept for display. A code unit is at least one byte, so twice the byte limit always
+// holds everything truncateTail can keep, plus enough before it to still report truncation.
+const DISPLAY_TAIL_LENGTH = DEFAULT_MAX_BYTES * 2;
+
 export class BashExecutionComponent extends Container {
 	private command: string;
-	private outputLines: string[] = [];
+	private outputChunks: string[] = [];
+	/** The end of the output, all that updateDisplay reads: its cost must not grow with the output. */
+	private displayTail = "";
+	/** Set by appendOutput(); render() rebuilds the display, so chunks that arrive between two frames cost one rebuild. */
+	private outputPending = false;
 	private status: "running" | "complete" | "cancelled" | "error" = "running";
 	private exitCode: number | undefined = undefined;
 	private loader: Loader;
@@ -87,17 +95,22 @@ export class BashExecutionComponent extends Container {
 		// Note: binary data is already sanitized in tui-renderer.ts executeBashCommand
 		const clean = stripAnsi(chunk).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
-		// Append to output lines
-		const newLines = clean.split("\n");
-		if (this.outputLines.length > 0 && newLines.length > 0) {
-			// Append first chunk to last line (incomplete line continuation)
-			this.outputLines[this.outputLines.length - 1] += newLines[0];
-			this.outputLines.push(...newLines.slice(1));
-		} else {
-			this.outputLines.push(...newLines);
+		this.outputChunks.push(clean);
+		this.displayTail += clean;
+		// Cut only at twice the length to keep, so the copying stays proportional to the output.
+		if (this.displayTail.length > DISPLAY_TAIL_LENGTH * 2) {
+			const dropped = this.displayTail.slice(0, -DISPLAY_TAIL_LENGTH);
+			// truncateTail treats blank lines differently. If the cut line had text, keep a character of text in it; it is
+			// too far from the end to be shown.
+			const cutLineHasText = dropped.slice(dropped.lastIndexOf("\n") + 1).trim().length > 0;
+			this.displayTail = (cutLineHasText ? "x" : "") + this.displayTail.slice(-DISPLAY_TAIL_LENGTH);
 		}
+		this.outputPending = true;
+	}
 
-		this.updateDisplay();
+	override render(width: number): readonly string[] {
+		if (this.outputPending) this.updateDisplay();
+		return super.render(width);
 	}
 
 	setComplete(
@@ -124,9 +137,10 @@ export class BashExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
+		this.outputPending = false;
+
 		// Apply truncation for LLM context limits (same limits as bash tool)
-		const fullOutput = this.outputLines.join("\n");
-		const contextTruncation = truncateTail(fullOutput, {
+		const contextTruncation = truncateTail(this.displayTail, {
 			maxLines: DEFAULT_MAX_LINES,
 			maxBytes: DEFAULT_MAX_BYTES,
 		});
@@ -220,7 +234,7 @@ export class BashExecutionComponent extends Container {
 	 * Get the raw output for creating BashExecutionMessage.
 	 */
 	getOutput(): string {
-		return this.outputLines.join("\n");
+		return this.outputChunks.join("");
 	}
 
 	/**
