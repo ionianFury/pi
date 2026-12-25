@@ -103,16 +103,35 @@ The top-level `usage` is the latest cumulative provider-reported usage for the a
 | Event | Fields | Meaning |
 |---|---|---|
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | Tool execution started. |
-| `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | The tool reported a partial result. |
+| `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | The tool reported a partial result, sent in full. |
+| `tool_execution_delta` | `toolCallId`, `toolName`, `drop`, `append`, `details` | The tool reported a partial result, sent as the change to the previous one of the same call. |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs` | Tool execution finished. `durationMs` is how long the tool's `execute()` took, measured with a monotonic clock; absent when the tool did not run. |
 
-Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest partial result supplied by the tool. Whether it replaces or extends an earlier update depends on that tool's result contract.
+Use `toolCallId` to correlate the lifecycle. Events of a call that another tool made also carry `parentToolCallId`. `partialResult` is the latest partial result supplied by the tool. Whether it replaces or extends an earlier update depends on that tool's result contract.
 
 ```json
 {"type":"tool_execution_start","toolCallId":"call_abc123","toolName":"bash","args":{"command":"ls -la"}}
 {"type":"tool_execution_update","toolCallId":"call_abc123","toolName":"bash","args":{"command":"ls -la"},"partialResult":{"content":[{"type":"text","text":"partial output"}],"details":{}}}
+{"type":"tool_execution_delta","toolCallId":"call_abc123","toolName":"bash","drop":0,"append":", more output","details":{}}
 {"type":"tool_execution_end","toolCallId":"call_abc123","toolName":"bash","result":{"content":[{"type":"text","text":"complete output"}],"details":{}},"isError":false}
 ```
+
+### Reconstruct partial tool results
+
+`tool_execution_delta` exists only on the wire. The SDK reports every partial result as `tool_execution_update` with a complete `partialResult`. Running commands report up to 10 times a second, each time with up to 50 KB of output, so JSON and RPC mode send a full `partialResult` only for:
+
+- the first partial result of a call
+- a partial result other than one plain text block with `details`
+- text that does not continue the previous text, for example because all of it was replaced
+- one in every 100 partial results of a call, so that a client that joined late can catch up
+
+All others are deltas. A client that shows live tool output keeps the latest partial result of each `toolCallId`:
+
+- On `tool_execution_update`, replace it with `partialResult`.
+- On `tool_execution_delta`, set its text to `text.slice(drop) + append` and replace its `details`. `drop` counts UTF-16 code units, like JavaScript string indexes. It is above zero when the tool reports only the end of its output. Ignore a delta for a call without an earlier `tool_execution_update`.
+- On `tool_execution_end`, replace it with the authoritative `result`.
+
+A client that ignores `tool_execution_delta` still gets correct partial results, but fewer of them. In both events, shell tools' `details.truncation` omits its `content` field, which repeats the text.
 
 ## Queue and state events
 
@@ -197,7 +216,7 @@ Extension UI records are a separate RPC subprotocol, not `AgentSessionEvent` val
 
 ## TypeScript types
 
-The SDK's `AgentSessionEvent` contains cumulative streaming snapshots for in-process consumers. JSON and RPC transform only `message_update`:
+The SDK's `AgentSessionEvent` contains cumulative streaming snapshots for in-process consumers. JSON and RPC transform `message_update` and most `tool_execution_update` events:
 
 ```typescript
 type WithoutPartial<T> = T extends { partial: unknown } ? Omit<T, "partial"> : T;
@@ -212,6 +231,15 @@ type JsonAgentSessionEvent =
       type: "message_update";
       usage: Usage;
       assistantMessageEvent: JsonAssistantMessageEvent<AssistantMessageEvent>;
+    }
+  | {
+      type: "tool_execution_delta";
+      toolCallId: string;
+      toolName: string;
+      parentToolCallId?: string;
+      drop: number;
+      append: string;
+      details?: unknown;
     };
 ```
 

@@ -11,7 +11,7 @@ import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
-import { toJsonEvent } from "./json-event.ts";
+import { createJsonEventConverter } from "./json-event.ts";
 
 /**
  * Options for print mode.
@@ -82,6 +82,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the JSON output.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
+		const toJsonEvent = createJsonEventConverter();
 		unsubscribe = session.subscribe((event) => {
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
@@ -89,8 +90,10 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		});
 		unsubscribeBackpressure =
 			mode === "json"
-				? session.agent.subscribe(async () => {
-						await waitForRawStdoutBackpressure();
+				? session.agent.subscribe(async (event) => {
+						// A running tool does not wait for its updates, so waiting here would only keep every
+						// partial result in memory. tool_execution_end waits for all of them.
+						if (event.type !== "tool_execution_update") await waitForRawStdoutBackpressure();
 					})
 				: undefined;
 		await session.bindExtensions({
