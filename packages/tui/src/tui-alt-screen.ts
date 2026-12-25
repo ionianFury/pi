@@ -38,6 +38,7 @@ import {
 	compositeTuiLine,
 	dispatchMouseEvent,
 	type OverlayHandle,
+	renderDeferredChild,
 	retargetMouseEvent,
 	TuiBase,
 	type TuiMouseButton,
@@ -80,6 +81,8 @@ const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES = 32 * 1024 * 1024;
 const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES = 64 * 1024 * 1024;
 const DOUBLE_CLICK_INTERVAL_MS = 500;
 const COPY_ERROR_FLASH_DURATION_MS = 5000;
+/** Time for offscreen rows between two chances for input. A single child is not split, so one can take longer. */
+const OFFSCREEN_SLICE_MS = 8;
 // Regular mode delegates double-click selection to the terminal emulator. Fullscreen owns mouse selection,
 // so it uses iTerm2's default "characters considered part of a word" set:
 // https://github.com/gnachman/iTerm2/blob/7f4ff739721f95d0b93003d8701c4523a7edf261/sources/Settings/iTermPreferences.m#L743
@@ -218,6 +221,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private previousScreenHeight = 0;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
+	/** Next child of `currentLayout.deferred` to render in the background. */
+	private nextDeferred = 0;
+	private offscreenSlice?: NodeJS.Immediate;
+	/** Set for a frame that has to leave no child put off. */
+	private renderAllRows = false;
 	private readonly implicitDocument: Component;
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
@@ -397,6 +405,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
 		this.closeSearch();
+		clearImmediate(this.offscreenSlice);
+		this.offscreenSlice = undefined;
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
 		this.stopScrollbarHover();
@@ -510,8 +520,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	scrollBy(lines: number): void {
-		this.getPrimaryScrollView().scrollBy(lines);
+		this.scrollViewBy(this.getPrimaryScrollView(), lines);
 		this.requestViewRender();
+	}
+
+	/** Scroll by rows as displayed: rows put off have no real height yet, so they are rendered before passing them. */
+	private scrollViewBy(scrollView: ScrollView, lines: number): number {
+		// A frame renders the next screen; what it leaves is only needed for a longer way.
+		if (scrollView.crossesDeferredRows(lines)) this.renderNow();
+		if (scrollView.crossesDeferredRows(lines)) this.finishOffscreenRows();
+		return scrollView.scrollBy(lines);
 	}
 
 	scrollToTop(): void {
@@ -525,6 +543,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
+		this.finishOffscreenRows();
 		if (!this.currentLayout) return;
 		const scrollView = this.getPrimaryScrollView();
 		const lines = getScrollViewBox(this.currentLayout, scrollView)?.scrollContentLines;
@@ -543,6 +562,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.closeSearch();
 			return;
 		}
+		this.finishOffscreenRows();
 		const component = new AltScreenSearchComponent(
 			(query) => this.updateSearchQuery(query),
 			this.searchNavigationButtonStyle,
@@ -1018,11 +1038,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const seen = new Set<ScrollView>();
 		for (const scrollView of this.currentLayout ? getScrollViewsAt(this.currentLayout, event.x, event.y) : []) {
 			seen.add(scrollView);
-			remaining = scrollView.scrollBy(remaining);
+			remaining = this.scrollViewBy(scrollView, remaining);
 			if (remaining === 0 || scrollView.overscroll === "contain") break;
 		}
 		const primary = this.getPrimaryScrollView();
-		if (remaining !== 0 && !seen.has(primary)) primary.scrollBy(remaining);
+		if (remaining !== 0 && !seen.has(primary)) this.scrollViewBy(primary, remaining);
 		this.updateScrollbarHover(event.x, event.y);
 		// Scrolling moves the viewport only. Reusing the previous component output keeps a wheel
 		// frame O(viewport); re-rendering a long transcript on every wheel event saturated a core.
@@ -1146,8 +1166,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.setScrollbarHover(target.scrollView);
 		const onThumb =
 			event.y >= target.geometry.thumbTop && event.y < target.geometry.thumbTop + target.geometry.thumbHeight;
-		const grabOffset = onThumb ? event.y - target.geometry.thumbTop : Math.floor(target.geometry.thumbHeight / 2);
-		if (!onThumb) this.scrollScrollbarToPointer(target.scrollView, target.geometry, event.y, grabOffset);
+		// The thumb pressed may have been drawn from estimated heights. The real one can be smaller and elsewhere, so the
+		// offset is taken from it: the drag then starts without a jump, also when the pointer is outside the real thumb.
+		this.finishOffscreenRows();
+		const geometry = this.getScrollbarTargetAt(event.x, event.y)?.geometry ?? target.geometry;
+		const grabOffset = onThumb ? event.y - geometry.thumbTop : Math.floor(geometry.thumbHeight / 2);
+		if (!onThumb) this.scrollScrollbarToPointer(target.scrollView, geometry, event.y, grabOffset);
 		this.scrollbarDrag = {
 			scrollView: target.scrollView,
 			grabOffset,
@@ -1406,6 +1430,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			!this.hasOverlay() && this.currentLayout
 				? getScrollViewsAt(this.currentLayout, event.x, event.y)[0]
 				: undefined;
+		if (scrollView) this.finishOffscreenRows();
 		const anchor = this.getSelectionPoint(event, scrollView);
 		const word = this.getWordSelection(anchor);
 		const clickCount = this.getClickCount(anchor, word);
@@ -1702,15 +1727,54 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return result;
 	}
 
+	/**
+	 * Render the children put off by the last frame. For whatever reads or addresses rows of the whole document: search,
+	 * prompt jumps, text selection, the scrollbar.
+	 */
+	private finishOffscreenRows(): void {
+		if (!this.currentLayout?.deferred.length) return;
+		this.renderAllRows = true;
+		try {
+			this.renderNow();
+		} finally {
+			this.renderAllRows = false;
+		}
+	}
+
+	/** Render children put off by the last frame in short slices, then show their rows with one more frame. */
+	private scheduleOffscreenSlice(): void {
+		if (this.offscreenSlice || !this.currentLayout?.deferred.length) return;
+		// An immediate runs after pending input and timers, so key presses and frames go first.
+		this.offscreenSlice = setImmediate(() => {
+			this.offscreenSlice = undefined;
+			// Without a layout, or at another width, the next frame decides what to render.
+			const layout = this.currentLayout;
+			if (!layout?.deferred.length || layout.width !== this.terminal.columns) return;
+			const end = performance.now() + OFFSCREEN_SLICE_MS;
+			do renderDeferredChild(layout.deferred[this.nextDeferred++]!);
+			while (this.nextDeferred < layout.deferred.length && performance.now() < end);
+			if (this.nextDeferred < layout.deferred.length) this.scheduleOffscreenSlice();
+			else this.requestRender();
+		});
+	}
+
 	protected override doRender(): void {
 		if (this.stopped || !this.altScreenActive) return;
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const requestViewRender = () => this.requestViewRender();
-		const reusableOutput = this.contentChanged ? undefined : this.currentLayout?.renderCache;
+		const reusableOutput =
+			this.contentChanged || this.currentLayout?.deferred.length ? undefined : this.currentLayout?.renderCache;
 		this.contentChanged = false;
-		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
+		// Search, a selection and a scrollbar drag hold rows of the whole document.
+		const onScreenFirst =
+			!this.renderAllRows &&
+			!this.activeSearch &&
+			!this.scrollbarDrag &&
+			!this.selectionPressActive &&
+			!this.getSelectionBounds();
+		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput, onScreenFirst);
 		if (this.refreshSearch(nextLayout)) {
 			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);
 		}
@@ -1811,5 +1875,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreenWidth = width;
 		this.previousScreenHeight = height;
 		this.currentLayout = nextLayout;
+		this.nextDeferred = 0;
+		this.scheduleOffscreenSlice();
 	}
 }

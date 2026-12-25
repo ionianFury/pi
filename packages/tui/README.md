@@ -373,6 +373,8 @@ container.addChild(component);
 container.removeChild(component);
 ```
 
+After changing most children at once, call `container.markChildrenChanged()`. When the container is a section of a fullscreen transcript (the primary `ScrollView` holds a `Container` of `Container`s), the next frame then renders only the children around the screen, and the others follow in short background slices. The same happens after `invalidate()` and a width change. Search, text selection, prompt jumps, and scrollbar drags render the rest first.
+
 ### Box
 
 Container that applies padding and background color to all children.

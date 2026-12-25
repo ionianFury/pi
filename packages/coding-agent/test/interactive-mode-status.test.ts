@@ -152,9 +152,9 @@ describe("InteractiveMode.setToolsExpanded", () => {
 			toolOutputExpanded: false,
 			customHeader: undefined,
 			builtInHeader: header,
-			loadedResourcesContainer: { children: [loadedResourcesChild] },
-			chatContainer: { children: [chatChild] },
-			pendingMessagesContainer: { children: [] },
+			loadedResourcesContainer: Object.assign(new Container(), { children: [loadedResourcesChild] }),
+			chatContainer: Object.assign(new Container(), { children: [chatChild] }),
+			pendingMessagesContainer: new Container(),
 			ui: { requestRender: vi.fn() },
 			showStatus: vi.fn(),
 		};

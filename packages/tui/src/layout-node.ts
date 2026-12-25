@@ -1,4 +1,4 @@
-import type { Component } from "./tui.ts";
+import type { Component, OnScreenFirstLines } from "./tui.ts";
 
 export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
 
@@ -30,6 +30,8 @@ export interface ScrollLayoutState {
 	readonly overscroll: "chain" | "contain";
 	readonly viewportHeight: number;
 	getContentWidth(width: number): number;
+	/** Render the content with the rows in view first. Undefined when it has to be rendered in full. */
+	renderOnScreenFirst?(width: number, viewportHeight: number): OnScreenFirstLines | undefined;
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
 }
 

@@ -13,6 +13,7 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -21,6 +22,7 @@ import {
 	type StatusIndicatorKind,
 	WorkingStatusIndicator,
 } from "../src/modes/interactive/components/status-indicator.ts";
+import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import * as externalEditor from "../src/modes/interactive/external-editor.ts";
 import {
 	createInteractiveTui,
@@ -188,6 +190,93 @@ describe("createInteractiveTui", () => {
 
 		expect(stableUi.mode).toBe("fullscreen");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
+	});
+});
+
+describe("InteractiveMode tool expansion in fullscreen", () => {
+	it("draws the tools on screen first and the others in the background", async () => {
+		initTheme("dark");
+		const terminal = new RecordingTerminal(60, 10);
+		const renderer = createInteractiveTui({
+			tuiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: "/tmp",
+			terminal,
+		});
+		const expandedCalls: string[] = [];
+		const customCalls: boolean[] = [];
+		const chatContainer = new Container();
+		// An extension's message renderer still runs inside setExpanded().
+		chatContainer.addChild(
+			new CustomMessageComponent(
+				{ role: "custom", customType: "note", content: "note", display: true, timestamp: 0 },
+				(_message, { expanded }) => {
+					customCalls.push(expanded);
+					return new Text(expanded ? "note, all of it" : "note", 0, 0);
+				},
+			),
+		);
+		for (let index = 0; index < 40; index++) {
+			const name = `tool${index}`;
+			const tool = new ToolExecutionComponent(
+				name,
+				name,
+				{},
+				{},
+				{
+					renderCall: () => new Text(name, 0, 0),
+					renderResult: (_result, { expanded }) => {
+						if (expanded) expandedCalls.push(name);
+						return new Text(expanded ? `${name} 1\n${name} 2\n${name} 3` : `${name} preview`, 0, 0);
+					},
+				},
+				renderer,
+				".",
+			);
+			tool.updateResult({ content: [{ type: "text", text: "output" }], isError: false });
+			chatContainer.addChild(tool);
+		}
+		const document = new Container();
+		document.addChild(chatContainer);
+		const { root } = createChatViewport({
+			document,
+			pendingMessages: new Container(),
+			status: new Container(),
+			editor: new Text("editor", 0, 0),
+			footer: new Text("footer", 0, 0),
+		});
+		renderer.setLayoutRoot(root);
+		const context = {
+			toolOutputExpanded: false,
+			customHeader: undefined,
+			builtInHeader: new Text("", 0, 0),
+			loadedResourcesContainer: new Container(),
+			chatContainer,
+			pendingMessagesContainer: new Container(),
+			showStatus: () => {},
+		};
+		const { setToolsExpanded } = InteractiveMode.prototype as unknown as {
+			setToolsExpanded(this: typeof context, expanded: boolean): void;
+		};
+		renderer.start();
+		try {
+			renderer.renderNow();
+			expect(document.render(60).join("\n")).toContain("tool0 preview");
+			customCalls.length = 0;
+
+			setToolsExpanded.call(context, true);
+			expect(customCalls).toEqual([true]);
+			expect(expandedCalls).toEqual([]);
+			renderer.renderNow();
+			expect(expandedCalls.length).toBeLessThan(6);
+			await terminal.flush();
+			expect(terminal.getViewport().join("\n")).toContain("tool39 3");
+
+			await vi.waitFor(() => expect(expandedCalls).toHaveLength(40));
+			expect(new Set(expandedCalls).size).toBe(40);
+		} finally {
+			renderer.stop({ preserveScreen: true });
+		}
 	});
 });
 

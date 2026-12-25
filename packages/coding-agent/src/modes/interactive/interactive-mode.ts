@@ -4393,6 +4393,7 @@ export class InteractiveMode {
 		for (const [toolCallId, component] of renderedPendingTools) {
 			this.pendingTools.set(toolCallId, component);
 		}
+		this.chatContainer.markChildrenChanged();
 		this.ui.requestRender();
 	}
 
@@ -4935,6 +4936,7 @@ export class InteractiveMode {
 					child.setExpanded(expanded);
 				}
 			}
+			container.markChildrenChanged();
 		}
 		this.showStatus(`Tool output: ${expanded ? "expanded" : "collapsed"}`);
 	}
