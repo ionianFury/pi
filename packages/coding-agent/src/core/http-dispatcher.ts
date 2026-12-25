@@ -1,3 +1,4 @@
+import { subscribe } from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
 import * as undici from "undici";
 
@@ -78,6 +79,20 @@ function createUndiciOriginDispatcher(origin: string | URL, options: object): un
 	);
 }
 
+/**
+ * Undici's WebSocket with the ping() method and "pong" event that Bun's WebSocket has. packages/ai uses them to
+ * notice dead connections without depending on undici.
+ */
+class PingableWebSocket extends undici.WebSocket {
+	ping(): void {
+		undici.ping(this);
+	}
+}
+
+function publishPong(message: unknown): void {
+	(message as { websocket: undici.WebSocket }).websocket.dispatchEvent(new Event("pong"));
+}
+
 export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {
 	const normalizedTimeoutMs = parseHttpIdleTimeoutMs(timeoutMs);
 	if (normalizedTimeoutMs === undefined) {
@@ -107,7 +122,12 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			? globalThis.fetch === originalGlobalFetch
 			: globalThis.fetch === installedGlobalFetch;
 	if (shouldInstallGlobals) {
-		undici.install?.();
+		// Bun has no undici.install, and its own WebSocket stays in place.
+		if (undici.install) {
+			undici.install();
+			globalThis.WebSocket = PingableWebSocket as unknown as typeof globalThis.WebSocket;
+			if (installedGlobalFetch === undefined) subscribe("undici:websocket:pong", publishPong);
+		}
 		installedGlobalFetch = globalThis.fetch;
 	}
 }

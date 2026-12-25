@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
+import type { Duplex } from "node:stream";
 import tls from "node:tls";
 import * as undici from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,6 +62,7 @@ describe("http proxy settings", () => {
 describe("http dispatcher", () => {
 	const originalDispatcher = undici.getGlobalDispatcher();
 	const originalFetch = globalThis.fetch;
+	const originalWebSocket = globalThis.WebSocket;
 	let savedProxyEnv: Record<(typeof DISPATCHER_PROXY_ENV_KEYS)[number], string | undefined>;
 
 	beforeEach(() => {
@@ -87,7 +90,57 @@ describe("http dispatcher", () => {
 			}
 		}
 		globalThis.fetch = originalFetch;
+		globalThis.WebSocket = originalWebSocket;
 		vi.restoreAllMocks();
+	});
+
+	// Runs first: the other tests put the original fetch back, after which the globals are not installed again.
+	it("gives the global WebSocket a ping() that is answered by a pong event", async () => {
+		const serverFrames: number[] = [];
+		const serverSockets: Duplex[] = [];
+		const server = http.createServer();
+		server.on("upgrade", (request, socket) => {
+			serverSockets.push(socket);
+			const accept = createHash("sha1")
+				.update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest("base64");
+			socket.write(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+			);
+			socket.on("data", (frame: Buffer) => {
+				serverFrames.push(frame[0]);
+				// Final ping frame in, final empty pong frame out.
+				if (frame[0] === 0x89) socket.write(Buffer.from([0x8a, 0x00]));
+			});
+			socket.on("error", () => {});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		if (!address || typeof address === "string") {
+			throw new Error("Server did not bind to a TCP port");
+		}
+
+		configureHttpDispatcher();
+		// Settings can change the timeout later, which installs the globals again.
+		configureHttpDispatcher(1_000);
+		const socket = new WebSocket(`ws://127.0.0.1:${address.port}`) as WebSocket & { ping(): void };
+		try {
+			await new Promise((resolve) => socket.addEventListener("open", resolve));
+			let pongs = 0;
+			const pong = new Promise<void>((resolve) =>
+				socket.addEventListener("pong", () => {
+					pongs++;
+					resolve();
+				}),
+			);
+			socket.ping();
+			await pong;
+			expect(pongs).toBe(1);
+			expect(serverFrames).toEqual([0x89]);
+		} finally {
+			for (const serverSocket of serverSockets) serverSocket.destroy();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
 	});
 
 	it("tunnels proxied HTTP origins", async () => {
