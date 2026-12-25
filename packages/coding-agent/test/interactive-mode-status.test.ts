@@ -122,24 +122,20 @@ describe("InteractiveMode.showStatus", () => {
 describe("InteractiveMode.showManagedToolStatus", () => {
 	beforeAll(() => initTheme("dark"));
 
-	test("renders tool updates as one contiguous group", () => {
+	test("shows the latest status of each tool as one contiguous group", () => {
 		const fakeThis: any = {
-			chatContainer: new Container(),
+			managedToolStatusContainer: new Container(),
+			managedToolStatuses: new Map(),
 			ui: { requestRender: vi.fn() },
-			managedToolStatusStarted: false,
-			lastStatusSpacer: undefined,
-			lastStatusText: undefined,
 		};
 		const showManagedToolStatus = (InteractiveMode as any).prototype.showManagedToolStatus;
 
-		showManagedToolStatus.call(fakeThis, { type: "info", message: "fd downloading" });
-		showManagedToolStatus.call(fakeThis, { type: "info", message: "rg downloading" });
-		showManagedToolStatus.call(fakeThis, { type: "warning", message: "rg failed" });
+		showManagedToolStatus.call(fakeThis, "fd", { type: "info", message: "fd downloading" });
+		showManagedToolStatus.call(fakeThis, "rg", { type: "info", message: "rg downloading" });
+		expect(normalizeRenderedOutput(fakeThis.managedToolStatusContainer)).toBe("fd downloading\n rg downloading");
 
-		expect(fakeThis.chatContainer.children).toHaveLength(4);
-		expect(normalizeRenderedOutput(fakeThis.chatContainer)).toBe(
-			"fd downloading\n rg downloading\n Warning: rg failed",
-		);
+		showManagedToolStatus.call(fakeThis, "rg", { type: "warning", message: "rg failed" });
+		expect(normalizeRenderedOutput(fakeThis.managedToolStatusContainer)).toBe("fd downloading\n Warning: rg failed");
 	});
 });
 

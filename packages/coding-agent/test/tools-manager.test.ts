@@ -153,6 +153,32 @@ describe("ensureTool", () => {
 		]);
 	});
 
+	it("shares one download between calls for the same tool and starts a new one after a failure", async () => {
+		delete process.env.PI_OFFLINE;
+		const lookups: Array<{ url: string; answer: (response: Response) => void }> = [];
+		vi.stubGlobal("fetch", (url: string) => new Promise<Response>((answer) => lookups.push({ url, answer })));
+		const statuses: ToolStatus[] = [];
+
+		const startup = ensureTool("rg", (status) => statuses.push(status));
+		const grep = ensureTool("rg");
+		const find = ensureTool("fd");
+
+		expect(lookups.map(({ url }) => url)).toEqual([
+			"https://github.com/BurntSushi/ripgrep/releases/latest",
+			"https://github.com/sharkdp/fd/releases/latest",
+		]);
+
+		// A response without a redirect fails the version lookup.
+		for (const { answer } of lookups) answer(new Response("not found", { status: 404 }));
+		await expect(Promise.all([startup, grep, find])).resolves.toEqual([undefined, undefined, undefined]);
+		expect(statuses.map(({ type }) => type)).toEqual(["info", "warning"]);
+
+		const retry = ensureTool("rg");
+		expect(lookups).toHaveLength(3);
+		lookups[2].answer(new Response("not found", { status: 404 }));
+		await expect(retry).resolves.toBeUndefined();
+	});
+
 	// #11209: ARM32 previously fell back to x86-64 release archives.
 	it.each(["arm", "ia32"])("does not download x86-64 binaries on %s", async (architecture) => {
 		delete process.env.PI_OFFLINE;

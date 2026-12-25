@@ -137,7 +137,11 @@ export function createGrepToolDefinition(
 
 				(async () => {
 					try {
+						// ensureTool can wait minutes for a download, which goes on for later calls: an abort only ends the wait.
+						const onAbortBeforeStart = () => settle(() => reject(new Error("Operation aborted")));
+						signal?.addEventListener("abort", onAbortBeforeStart, { once: true });
 						const rgPath = await ensureTool("rg");
+						signal?.removeEventListener("abort", onAbortBeforeStart);
 						if (!rgPath) {
 							settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
 							return;

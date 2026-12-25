@@ -55,7 +55,7 @@ function createSubmitContext(): SubmitContext {
 }
 
 describe("InteractiveMode startup input", () => {
-	it("restores a prompt submitted while managed-tool setup is running", () => {
+	it("restores a prompt submitted before the submit handler is installed", () => {
 		const context: StartupSubmitContext = {
 			editor: { setText: vi.fn() },
 			showStatus: vi.fn(),
