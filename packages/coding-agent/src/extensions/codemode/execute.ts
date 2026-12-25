@@ -55,6 +55,14 @@ import {
 
 const ARGS_PREVIEW_CHARS = 200;
 const ERROR_PREVIEW_CHARS = 500;
+/** Shortest time between two progress updates, like bash's. */
+const UPDATE_THROTTLE_MS = 100;
+/**
+ * Time between two progress updates per nested call they carry. Every update copies all calls, so a
+ * fixed interval would still make the updates of a long script grow with the square of its calls
+ * (#10723). This limits them to about 2,000 call records per second; it exceeds the throttle above 200 calls.
+ */
+const UPDATE_MS_PER_CALL = 0.5;
 /** `models.classify()` and `models.generateImages()` calls one script may have in flight; `Promise.all` over many items queues the rest. */
 const MAX_CONCURRENT_MODEL_CALLS = 4;
 /**
@@ -554,9 +562,25 @@ export async function executeCodemode(
 	};
 
 	const snapshot = (): CodemodeToolDetails => ({ calls: calls.map((call) => ({ ...call })) });
-	const publish = () => onUpdate?.({ content: [], details: snapshot() });
 	// Show the script as running before its first nested call, so the row's timer starts.
-	publish();
+	onUpdate?.({ content: [], details: snapshot() });
+
+	let acceptingUpdates = true;
+	let lastUpdateAt = Number.NEGATIVE_INFINITY;
+	/** Set while an update waits for its interval to pass. */
+	let updateTimer: NodeJS.Timeout | undefined;
+	const emitUpdate = () => {
+		updateTimer = undefined;
+		lastUpdateAt = performance.now();
+		onUpdate?.({ content: [], details: snapshot() });
+	};
+	const publish = () => {
+		if (!onUpdate || !acceptingUpdates || updateTimer) return;
+		const interval = Math.max(UPDATE_THROTTLE_MS, calls.length * UPDATE_MS_PER_CALL);
+		const delay = interval - (performance.now() - lastUpdateAt);
+		if (delay <= 0) emitUpdate();
+		else updateTimer = setTimeout(emitUpdate, delay);
+	};
 
 	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
 	// ALL_TOOLS entries carry the declaration.
@@ -666,6 +690,9 @@ export async function executeCodemode(
 			executePending: pending.execute,
 		});
 	} finally {
+		// Tools that ignore an abort or a timeout settle later: they must not send updates after the result.
+		acceptingUpdates = false;
+		clearTimeout(updateTimer);
 		await sandbox?.close();
 		if (reserved) {
 			reserved = false;
@@ -676,6 +703,8 @@ export async function executeCodemode(
 	for (const call of calls) {
 		if (call.status === "running") call.status = "cancelled";
 	}
+	// The script ended while an update was waiting.
+	if (updateTimer) emitUpdate();
 
 	const scriptOutput = [...result.output];
 	if (result.ok) {
