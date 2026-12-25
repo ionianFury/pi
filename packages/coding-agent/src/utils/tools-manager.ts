@@ -325,13 +325,26 @@ const TERMUX_PACKAGES: Record<string, string> = {
 	rg: "ripgrep",
 };
 
+// Downloads in progress. Interactive mode starts them in the background, so grep, find and startup can ask for the
+// same tool at once: they share one download, because its archive path is fixed.
+const toolDownloads = new Map<"fd" | "rg", Promise<string>>();
+
+function downloadToolOnce(tool: "fd" | "rg"): Promise<string> {
+	let download = toolDownloads.get(tool);
+	if (!download) {
+		download = downloadTool(tool).finally(() => toolDownloads.delete(tool));
+		toolDownloads.set(tool, download);
+	}
+	return download;
+}
+
 export interface ToolStatus {
 	type: "info" | "warning";
 	message: string;
 }
 
 /**
- * Ensure a tool is available, downloading if necessary.
+ * Ensure a tool is available, downloading if necessary. Calls during a download wait for that download.
  * Reports progress through `onStatus`; status messages are otherwise silent.
  * Returns the tool path, or undefined if unavailable.
  * Reads the agent dir: do not call it while modules load, before main() has applied --agent-dir.
@@ -374,7 +387,7 @@ export async function ensureTool(
 	onStatus?.({ type: "info", message: `${config.name} not found. Downloading...` });
 
 	try {
-		const path = await downloadTool(tool);
+		const path = await downloadToolOnce(tool);
 		onStatus?.({ type: "info", message: `${config.name} installed to ${path}` });
 		return path;
 	} catch (e) {

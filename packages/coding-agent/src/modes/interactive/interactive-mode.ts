@@ -148,7 +148,7 @@ import { getCwdRelativePath, pathsEqual, resolveLinkUrl, resolvePath, shortenHom
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { stripBom } from "../../utils/text.ts";
-import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
+import { ensureTool, getToolPath, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
@@ -634,7 +634,11 @@ export class InteractiveMode {
 	private lastStatusSpacer: Spacer | undefined = undefined;
 	private lastStatusText: ThemedText | undefined = undefined;
 	private lastStatusMessage = "";
-	private managedToolStatusStarted = false;
+
+	// Status of the fd and rg downloads, below the chat until the next run starts after both ended
+	private managedToolStatusContainer: Container;
+	private managedToolStatuses = new Map<"fd" | "rg", ToolStatus>();
+	private managedToolsSettled = false;
 
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
@@ -791,6 +795,8 @@ export class InteractiveMode {
 		this.documentContainer.addChild(this.headerContainer);
 		this.documentContainer.addChild(this.loadedResourcesContainer);
 		this.documentContainer.addChild(this.chatContainer);
+		this.managedToolStatusContainer = new Container();
+		this.documentContainer.addChild(this.managedToolStatusContainer);
 		this.pendingMessagesContainer = new Container();
 		this.statusContainer = new Container();
 		this.widgetContainerAbove = new Container();
@@ -1256,16 +1262,12 @@ export class InteractiveMode {
 		if (this.renderer.mode === "fullscreen") this.showFullscreenModelScopeNotice();
 		this.ui.requestRender();
 
-		// Ensure fd and rg are available after mounting the TUI (downloads if missing, adds to PATH via getBinDir)
-		// so slow downloads do not make startup appear frozen.
-		// Both are needed: fd for autocomplete, rg for grep tool and bash commands.
-		const [fdPath] = await Promise.all([
-			ensureTool("fd", (status) => this.showManagedToolStatus(status)),
-			ensureTool("rg", (status) => this.showManagedToolStatus(status)),
-		]);
-		this.fdPath = fdPath;
+		// An installed fd is known here, before the editor gets its autocomplete provider. Missing tools download in
+		// the background: with a slow or stalled network that takes from seconds to minutes.
+		this.fdPath = getToolPath("fd") ?? undefined;
+		void this.installMissingManagedTools();
 
-		// Enable the remaining input handlers only after managed-tool setup completes.
+		// Enable the remaining input handlers.
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
 		this.ui.requestRender();
@@ -3675,6 +3677,7 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				this.moveManagedToolStatusToChat();
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
@@ -4082,18 +4085,45 @@ export class InteractiveMode {
 		return textBlocks.map((c) => (c as { text: string }).text).join("");
 	}
 
-	/** Show a managed-tool status update in the chat. */
-	private showManagedToolStatus(status: ToolStatus): void {
-		if (!this.managedToolStatusStarted) {
-			this.chatContainer.addChild(new Spacer(1));
-			this.managedToolStatusStarted = true;
+	/**
+	 * Download fd and rg if they are missing. fd serves `@` file completion, which starts working when it arrives.
+	 * rg serves the grep tool and bash commands, which find it on PATH (getShellEnv) once it is installed.
+	 */
+	private async installMissingManagedTools(): Promise<void> {
+		const installFd = async () => {
+			if (this.fdPath) return;
+			const fdPath = await ensureTool("fd", (status) => this.showManagedToolStatus("fd", status));
+			if (!fdPath || !this.isInitialized) return;
+			this.fdPath = fdPath;
+			try {
+				this.setupAutocompleteProvider();
+			} catch (error) {
+				// This calls the autocomplete wrappers of extensions; nothing awaits it, so a throw would end pi.
+				this.showError(error instanceof Error ? error.message : String(error));
+			}
+		};
+		await Promise.all([installFd(), ensureTool("rg", (status) => this.showManagedToolStatus("rg", status))]);
+		this.managedToolsSettled = true;
+	}
+
+	/** Show the latest status of a managed tool below the chat, so that a late one does not split the conversation. */
+	private showManagedToolStatus(tool: "fd" | "rg", status: ToolStatus): void {
+		this.managedToolStatuses.set(tool, status);
+		this.managedToolStatusContainer.clear();
+		this.managedToolStatusContainer.addChild(new Spacer(1));
+		for (const { type, message } of this.managedToolStatuses.values()) {
+			const text = type === "warning" ? `Warning: ${message}` : message;
+			const color = type === "warning" ? "warning" : "dim";
+			this.managedToolStatusContainer.addChild(new ThemedText(() => theme.fg(color, text), 1, 0));
 		}
-		const message = status.type === "warning" ? `Warning: ${status.message}` : status.message;
-		const color = status.type === "warning" ? "warning" : "dim";
-		this.chatContainer.addChild(new ThemedText(() => theme.fg(color, message), 1, 0));
-		this.lastStatusSpacer = undefined;
-		this.lastStatusText = undefined;
 		this.ui.requestRender();
+	}
+
+	/** Once both tools settled, a starting run leaves their status behind as chat lines, above the run's messages. */
+	private moveManagedToolStatusToChat(): void {
+		if (!this.managedToolsSettled) return;
+		for (const line of this.managedToolStatusContainer.children) this.chatContainer.addChild(line);
+		this.managedToolStatusContainer.clear();
 	}
 
 	/**
