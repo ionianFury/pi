@@ -45,7 +45,7 @@ All prompts are supplied when the process starts. The process streams events for
 
 A failed or aborted assistant response appears in the event stream but does not by itself produce a nonzero exit status. Inspect the events when success or failure matters. Pi still exits nonzero if the invocation throws an error.
 
-Streaming `message_update` records contain deltas rather than a growing message snapshot. Assemble live output from the delta events, then replace it with the authoritative message from `message_end`.
+Streaming `message_update` records contain deltas rather than a growing message snapshot. Assemble live output from the delta events, then replace it with the authoritative message from `message_end`. Partial tool results work the same way: `tool_execution_delta` changes the last `tool_execution_update`, and `tool_execution_end` has the final result.
 
 `agent_end` can be followed by automatic recovery or queued work. `agent_settled` marks the end of automatic work for the current run.
 

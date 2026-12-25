@@ -28,7 +28,7 @@ import {
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
-import { toJsonEvent } from "../json-event.ts";
+import { createJsonEventConverter } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,
@@ -326,14 +326,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
+		const toJsonEvent = createJsonEventConverter();
 		unsubscribe = session.subscribe((event) => {
 			output(toJsonEvent(event));
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}
 		});
-		unsubscribeBackpressure = session.agent.subscribe(async () => {
-			await waitForRawStdoutBackpressure();
+		unsubscribeBackpressure = session.agent.subscribe(async (event) => {
+			// A running tool does not wait for its updates, so waiting here would only keep every
+			// partial result in memory. tool_execution_end waits for all of them.
+			if (event.type !== "tool_execution_update") await waitForRawStdoutBackpressure();
 		});
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
