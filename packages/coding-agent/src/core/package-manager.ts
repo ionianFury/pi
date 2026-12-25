@@ -184,6 +184,25 @@ export interface PackageManager {
  */
 export type PackageCommandOutput = "inherit" | "capture";
 
+/**
+ * Network and process work already done for packages. A host shares one between the resource loaders of its
+ * sessions, so /new, /resume and /fork do not repeat what startup did. /reload clears it.
+ */
+export class PackageWorkMemory {
+	/** Keys (`getWorkKey`) of temporary sources that were installed or checked for a newer version. */
+	readonly refreshedTemporarySources = new Set<string>();
+	/** Error message of each failed install, by key (`getWorkKey`). */
+	readonly failedInstalls = new Map<string, string>();
+	/** Global npm root by npm command. */
+	readonly globalNpmRoots = new Map<string, string>();
+
+	clear(): void {
+		this.refreshedTemporarySources.clear();
+		this.failedInstalls.clear();
+		this.globalNpmRoots.clear();
+	}
+}
+
 interface PackageManagerOptions {
 	cwd: string;
 	agentDir: string;
@@ -192,6 +211,8 @@ interface PackageManagerOptions {
 	commandOutput?: PackageCommandOutput;
 	/** Names of built-in extensions, resolved as `builtin:<name>` extension resources. */
 	builtinExtensions?: string[];
+	/** Without it, every resolve refreshes temporary sources and retries failed installs. */
+	workMemory?: PackageWorkMemory;
 }
 
 type SourceScope = "user" | "project" | "temporary";
@@ -915,8 +936,8 @@ export class DefaultPackageManager implements PackageManager {
 	private agentDir: string;
 	private settingsManager: SettingsManager;
 	private builtinExtensions: string[];
-	private globalNpmRoot: string | undefined;
-	private globalNpmRootCommandKey: string | undefined;
+	private workMemory: PackageWorkMemory | undefined;
+	private globalNpmRoots: Map<string, string>;
 	private progressCallback: ProgressCallback | undefined;
 	private commandOutput: PackageCommandOutput;
 
@@ -926,6 +947,8 @@ export class DefaultPackageManager implements PackageManager {
 		this.settingsManager = options.settingsManager;
 		this.builtinExtensions = options.builtinExtensions ?? [];
 		this.commandOutput = options.commandOutput ?? "inherit";
+		this.workMemory = options.workMemory;
+		this.globalNpmRoots = options.workMemory?.globalNpmRoots ?? new Map();
 	}
 
 	setProgressCallback(callback: ProgressCallback | undefined): void {
@@ -1482,12 +1505,18 @@ export class DefaultPackageManager implements PackageManager {
 				continue;
 			}
 
-			const installMissing = async (): Promise<boolean> => {
+			// Callers look for the package on disk first, so one installed meanwhile by another process is found.
+			const installMissing = async (workKey: string): Promise<boolean> => {
 				if (isOfflineModeEnabled()) return false;
 				if (onMissing) {
 					const action = await onMissing(resolvedSource);
 					if (action === "skip") return false;
 					if (action === "error") throw new Error(`Missing source: ${resolvedSource}`);
+				}
+				const knownFailure = this.workMemory?.failedInstalls.get(workKey);
+				if (knownFailure !== undefined) {
+					installFailures.push({ source: resolvedSource, scope: resolvedScope, message: knownFailure });
+					return false;
 				}
 				// A source that cannot be installed (no network, missing package, failing git prepare step)
 				// must not abort startup. Skip its resources, like offline mode does, and report the failure.
@@ -1495,39 +1524,43 @@ export class DefaultPackageManager implements PackageManager {
 					await this.withProgress("install", resolvedSource, `Installing ${resolvedSource}...`, () =>
 						this.installParsedSource(parsed, resolvedScope),
 					);
+					if (resolvedScope === "temporary") this.workMemory?.refreshedTemporarySources.add(workKey);
 					return true;
 				} catch (error) {
-					installFailures.push({
-						source: resolvedSource,
-						scope: resolvedScope,
-						message: error instanceof Error ? error.message : String(error),
-					});
+					const message = error instanceof Error ? error.message : String(error);
+					installFailures.push({ source: resolvedSource, scope: resolvedScope, message });
+					this.workMemory?.failedInstalls.set(workKey, message);
 					return false;
 				}
 			};
 
 			if (parsed.type === "npm") {
 				let installedPath = this.getNpmInstallPath(parsed, resolvedScope);
+				const workKey = this.getWorkKey(resolvedSource, installedPath);
 				const needsInstall =
 					!existsSync(installedPath) || !(await this.installedNpmMatchesConfiguredVersion(parsed, installedPath));
 				if (
 					!needsInstall &&
 					resolvedScope === "temporary" &&
 					!parsed.pinned &&
-					(await this.npmHasAvailableUpdate(parsed, installedPath))
+					!isOfflineModeEnabled() &&
+					!this.workMemory?.refreshedTemporarySources.has(workKey)
 				) {
-					// Temporary (-e) sources have no `pi update` path, so refresh unpinned ones on load like
-					// temporary git sources. Like `pi update`, install `name@latest` for unversioned specs because a bare
-					// `npm install name` keeps the range already saved in the temporary package.json.
-					const spec = parsed.version ? parsed.spec : `${parsed.name}@latest`;
-					try {
-						await this.installNpm({ ...parsed, spec }, resolvedScope, true);
-					} catch {
-						// Keep the cached install if the refresh fails.
+					if (await this.npmHasAvailableUpdate(parsed, installedPath)) {
+						// Temporary (-e) sources have no `pi update` path, so refresh unpinned ones on load like
+						// temporary git sources. Like `pi update`, install `name@latest` for unversioned specs because a bare
+						// `npm install name` keeps the range already saved in the temporary package.json.
+						const spec = parsed.version ? parsed.spec : `${parsed.name}@latest`;
+						try {
+							await this.installNpm({ ...parsed, spec }, resolvedScope, true);
+						} catch {
+							// Keep the cached install if the refresh fails.
+						}
 					}
+					this.workMemory?.refreshedTemporarySources.add(workKey);
 				}
 				if (needsInstall) {
-					const installed = await installMissing();
+					const installed = await installMissing(workKey);
 					if (!installed) continue;
 					installedPath = this.getNpmInstallPath(parsed, resolvedScope);
 				}
@@ -1539,11 +1572,17 @@ export class DefaultPackageManager implements PackageManager {
 
 			if (parsed.type === "git") {
 				const installedPath = this.getGitInstallPath(parsed, resolvedScope);
+				const workKey = this.getWorkKey(resolvedSource, installedPath);
 				if (!existsSync(installedPath)) {
-					const installed = await installMissing();
+					const installed = await installMissing(workKey);
 					if (!installed) continue;
-				} else if (resolvedScope === "temporary" && !isOfflineModeEnabled()) {
+				} else if (
+					resolvedScope === "temporary" &&
+					!isOfflineModeEnabled() &&
+					!this.workMemory?.refreshedTemporarySources.has(workKey)
+				) {
 					await this.refreshTemporaryGitSource(parsed, resolvedSource, installedPath);
+					this.workMemory?.refreshedTemporarySources.add(workKey);
 				}
 				metadata.baseDir = installedPath;
 				metadata.packageRoot = installedPath;
@@ -1551,6 +1590,11 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		}
 		return installFailures;
+	}
+
+	/** Key of work in the memory: the source, its folder (which depends on scope, agent dir and cwd) and the npm command. */
+	private getWorkKey(source: string, installedPath: string): string {
+		return [source, installedPath, ...(this.settingsManager.getNpmCommand() ?? [])].join("\0");
 	}
 
 	private findAutoloadDeltaBase(
@@ -2331,17 +2375,16 @@ export class DefaultPackageManager implements PackageManager {
 	private getGlobalNpmRoot(): string {
 		const npmCommand = this.getNpmCommand();
 		const commandKey = [npmCommand.command, ...npmCommand.args].join("\0");
-		if (this.globalNpmRoot && this.globalNpmRootCommandKey === commandKey) {
-			return this.globalNpmRoot;
-		}
+		let root = this.globalNpmRoots.get(commandKey);
+		if (root) return root;
 		if (this.getPackageManagerName() === "bun") {
 			const binDir = this.runNpmCommandSync(["pm", "bin", "-g"]).trim();
-			this.globalNpmRoot = join(dirname(binDir), "install", "global", "node_modules");
+			root = join(dirname(binDir), "install", "global", "node_modules");
 		} else {
-			this.globalNpmRoot = this.runNpmCommandSync(["root", "-g"]).trim();
+			root = this.runNpmCommandSync(["root", "-g"]).trim();
 		}
-		this.globalNpmRootCommandKey = commandKey;
-		return this.globalNpmRoot;
+		this.globalNpmRoots.set(commandKey, root);
+		return root;
 	}
 
 	private getPnpmGlobalPackagePath(packageName: string): string | undefined {
