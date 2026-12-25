@@ -2,10 +2,12 @@ import { Worker } from "node:worker_threads";
 import {
 	IMAGE_RESIZE_WORKER_RESPONSE_TYPE,
 	type ImageResizeOptions,
+	keepImageWithinLimits,
 	type ResizedImage,
 	type ResizeImageWorkerResponse,
 	resizeImageInProcess,
 } from "./image-resize-core.ts";
+import { hasAllPixels, parseIntactImage } from "./intact-image.ts";
 
 export type { ImageResizeOptions, ResizedImage } from "./image-resize-core.ts";
 
@@ -82,12 +84,20 @@ async function resizeImageInWorker(
  * block the TUI event loop. If the worker cannot be loaded (for example in some
  * Bun compiled executable layouts), fall back to in-process resizing so image
  * reads still work.
+ *
+ * An intact PNG or JPEG within the limits is returned without starting a worker.
  */
 export async function resizeImage(
 	inputBytes: Uint8Array,
 	mimeType: string,
 	options?: ImageResizeOptions,
 ): Promise<ResizedImage | null> {
+	const intact = parseIntactImage(inputBytes, mimeType);
+	if (intact) {
+		const unchanged = keepImageWithinLimits(inputBytes, mimeType, intact.width, intact.height, options);
+		if (unchanged && (!intact.pixels || (await hasAllPixels(intact.pixels)))) return unchanged;
+	}
+
 	const isTypeScriptRuntime = import.meta.url.endsWith(".ts");
 	const workerUrl = new URL(
 		isTypeScriptRuntime ? "./image-resize-worker.ts" : "./image-resize-worker.js",

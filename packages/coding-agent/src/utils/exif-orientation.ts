@@ -94,7 +94,7 @@ function hasExifHeader(bytes: Uint8Array, offset: number): boolean {
 	);
 }
 
-function getExifOrientation(bytes: Uint8Array): number {
+export function getExifOrientation(bytes: Uint8Array): number {
 	let tiffOffset = -1;
 
 	// JPEG: starts with FF D8

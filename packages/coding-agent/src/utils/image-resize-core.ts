@@ -53,6 +53,28 @@ function encodeCandidate(buffer: Uint8Array, mimeType: string): EncodedCandidate
 	};
 }
 
+/** The image as it is, if its size and its base64 are within all limits. */
+export function keepImageWithinLimits(
+	inputBytes: Uint8Array,
+	mimeType: string,
+	width: number,
+	height: number,
+	options?: ImageResizeOptions,
+): ResizedImage | undefined {
+	const opts = { ...DEFAULT_OPTIONS, ...options };
+	const inputBase64Size = Math.ceil(inputBytes.byteLength / 3) * 4;
+	if (width > opts.maxWidth || height > opts.maxHeight || inputBase64Size >= opts.maxBytes) return undefined;
+	return {
+		data: Buffer.from(inputBytes.buffer, inputBytes.byteOffset, inputBytes.byteLength).toString("base64"),
+		mimeType: mimeType || "image/png",
+		originalWidth: width,
+		originalHeight: height,
+		width,
+		height,
+		wasResized: false,
+	};
+}
+
 /**
  * Resize an image to fit within the specified max dimensions and encoded file size.
  * Returns null if the image cannot be resized below maxBytes.
@@ -72,7 +94,6 @@ export async function resizeImageInProcess(
 	options?: ImageResizeOptions,
 ): Promise<ResizedImage | null> {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
-	const inputBase64Size = Math.ceil(inputBytes.byteLength / 3) * 4;
 
 	const photon = await loadPhoton();
 	if (!photon) {
@@ -87,20 +108,9 @@ export async function resizeImageInProcess(
 
 		const originalWidth = image.get_width();
 		const originalHeight = image.get_height();
-		const format = mimeType.split("/")[1] ?? "png";
 
-		// Check if already within all limits (dimensions AND encoded size)
-		if (originalWidth <= opts.maxWidth && originalHeight <= opts.maxHeight && inputBase64Size < opts.maxBytes) {
-			return {
-				data: Buffer.from(inputBytes).toString("base64"),
-				mimeType: mimeType || `image/${format}`,
-				originalWidth,
-				originalHeight,
-				width: originalWidth,
-				height: originalHeight,
-				wasResized: false,
-			};
-		}
+		const unchanged = keepImageWithinLimits(inputBytes, mimeType, originalWidth, originalHeight, options);
+		if (unchanged) return unchanged;
 
 		// Calculate initial dimensions respecting max limits
 		let targetWidth = originalWidth;

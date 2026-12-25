@@ -1,7 +1,8 @@
 import { crc32, deflateSync } from "node:zlib";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import type { ToolResultContent } from "../src/utils/tool-result-images.ts";
-import { normalizeToolResultImages } from "../src/utils/tool-result-images.ts";
+import type { NormalizeToolResultImagesOptions, ToolResultContent } from "../src/utils/tool-result-images.ts";
+import { markImageProcessed, normalizeToolResultImages } from "../src/utils/tool-result-images.ts";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -133,5 +134,41 @@ describe("normalizeToolResultImages", () => {
 		expect(normalized.map((block) => block.type)).toEqual(["text", "image", "text", "text"]);
 		expect(normalized[0]).toEqual({ type: "text", text: "before" });
 		expect(normalized[3]).toEqual({ type: "text", text: "after" });
+	});
+
+	describe("images a tool already processed", () => {
+		// Oversized, so that processing it is visible in the result.
+		const oversized = createPng(2400, 100).toString("base64");
+		const resizeOptions = { maxWidth: 1000, maxHeight: 1000, maxBytes: 500000, jpegQuality: 70 };
+
+		it("are not processed again with the same settings", async () => {
+			const block: ImageContent = { type: "image", data: oversized, mimeType: "image/png" };
+			markImageProcessed(block, true, resizeOptions);
+			const content = [block];
+
+			expect(await normalizeToolResultImages(content, { resizeOptions })).toBe(content);
+		});
+
+		it.each<[string, (block: ImageContent) => ImageContent, NormalizeToolResultImagesOptions]>([
+			["replaced by a copy", (block) => ({ ...block }), {}],
+			["changed in place", (block) => Object.assign(block, { data: createPng(2500, 100).toString("base64") }), {}],
+			["met by other limits", (block) => block, { resizeOptions }],
+		])("are processed when %s", async (_name, change, options) => {
+			const block: ImageContent = { type: "image", data: oversized, mimeType: "image/png" };
+			markImageProcessed(block, true, undefined);
+			const content = [change(block)];
+
+			expect((await normalizeToolResultImages(content, options)).map((item) => item.type)).toEqual([
+				"image",
+				"text",
+			]);
+		});
+
+		it("are processed when resizing was off for the tool only", async () => {
+			const block: ImageContent = { type: "image", data: oversized, mimeType: "image/png" };
+			markImageProcessed(block, false, undefined);
+
+			expect(await normalizeToolResultImages([block])).toHaveLength(2);
+		});
 	});
 });
