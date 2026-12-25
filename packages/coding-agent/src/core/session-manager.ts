@@ -950,6 +950,88 @@ function buildSessionInfosWithConcurrency(
 	);
 }
 
+async function findSessionFilesInDir(dir: string): Promise<SessionFileCandidate[]> {
+	return (await readdir(dir))
+		.filter((file) => file.endsWith(".jsonl"))
+		.sort((a, b) => b.localeCompare(a))
+		.map((file) => ({ path: join(dir, file) }));
+}
+
+/** Session files of all project directories, most recently modified first. */
+async function findSessionFilesInAllProjects(signal?: AbortSignal): Promise<SessionFileCandidate[]> {
+	const sessionsDir = getSessionsDir();
+	if (!existsSync(sessionsDir)) return [];
+	const entries = await readdir(sessionsDir, { withFileTypes: true });
+	const dirs = entries
+		.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+		.map((entry) => join(sessionsDir, entry.name));
+
+	const dirFiles = await mapWithConcurrency(
+		dirs,
+		MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
+		async (dir) => {
+			try {
+				return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
+			} catch {
+				return [];
+			}
+		},
+		signal,
+	);
+	const candidates = await mapWithConcurrency(
+		dirFiles.flat(),
+		MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
+		async (path): Promise<SessionFileCandidate> => {
+			try {
+				return { path, stats: await stat(path) };
+			} catch {
+				return { path };
+			}
+		},
+		signal,
+	);
+	return candidates.sort(
+		(a, b) =>
+			(b.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) - (a.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) ||
+			basename(b.path).localeCompare(basename(a.path)),
+	);
+}
+
+/** The part of a session's metadata that its header holds. */
+type SessionIdentity = Pick<SessionInfo, "path" | "id" | "cwd">;
+
+/** Finds the header as buildSessionInfo() does, with no limit on its size, and stops reading there. */
+async function readSessionIdentity(path: string): Promise<SessionIdentity | null> {
+	const stream = createReadStream(path, { encoding: "utf8", highWaterMark: SESSION_HEADER_READ_BUFFER_SIZE });
+	try {
+		for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+			const header = parseSessionHeaderCandidate(line);
+			if (header === undefined) continue;
+			return header && { path, id: header.id, cwd: getSessionHeaderCwd(header) ?? "" };
+		}
+		return null;
+	} catch {
+		return null;
+	} finally {
+		stream.destroy();
+	}
+}
+
+async function findSessionsByIdPrefix(files: SessionFileCandidate[], idPrefix: string): Promise<SessionIdentity[]> {
+	// Concurrent, as one read at a time is slow for many files on a disk with high latency.
+	const sessions = await mapWithConcurrency(files, MAX_CONCURRENT_SESSION_INFO_LOADS, (file) =>
+		readSessionIdentity(file.path),
+	);
+	return sessions.filter((session): session is SessionIdentity => session?.id.startsWith(idPrefix) ?? false);
+}
+
+/** Activity times are in the transcript bodies, so these are read only when there is a choice to make. */
+async function pickMostRecentlyActive(sessions: SessionIdentity[]): Promise<SessionIdentity | undefined> {
+	if (sessions.length <= 1) return sessions[0];
+	const infos = await buildSessionInfosWithConcurrency(sessions, () => {});
+	return sortSessionInfos(infos.filter((info): info is SessionInfo => info !== null))[0];
+}
+
 async function listSessionsFromDir(
 	dir: string,
 	onProgress?: SessionListProgress,
@@ -959,11 +1041,7 @@ async function listSessionsFromDir(
 	if (!existsSync(dir)) return [];
 
 	try {
-		const dirEntries = await readdir(dir);
-		const files = dirEntries
-			.filter((file) => file.endsWith(".jsonl"))
-			.sort((a, b) => b.localeCompare(a))
-			.map((file) => ({ path: join(dir, file) }));
+		const files = await findSessionFilesInDir(dir);
 		const total = files.length;
 		const partialSessions: SessionInfo[] = [];
 		let loaded = 0;
@@ -1945,6 +2023,53 @@ export class SessionManager {
 	}
 
 	/**
+	 * Find the session list() would show first among those whose ID starts with a prefix.
+	 * Loads transcript bodies only when several sessions match.
+	 * @param cwd Working directory (used to compute default session directory)
+	 * @param idPrefix Full or partial session ID
+	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 */
+	static async findByIdPrefix(cwd: string, idPrefix: string, sessionDir?: string): Promise<string | undefined> {
+		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
+		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+		const resolvedCwd = resolvePath(cwd);
+
+		try {
+			const matches = await findSessionsByIdPrefix(await findSessionFilesInDir(dir), idPrefix);
+			const included = matches.filter((session) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd));
+			return (await pickMostRecentlyActive(included))?.path;
+		} catch {
+			// Session discovery is best-effort, matching list().
+			return undefined;
+		}
+	}
+
+	/**
+	 * Find the session listAll() would show first among those with an ID, else among those whose ID starts with it.
+	 * Loads transcript bodies only when several sessions match.
+	 * @param id Full or partial session ID
+	 * @param sessionDir Optional session directory. If omitted, searches all project directories.
+	 */
+	static async findByIdInAllProjects(
+		id: string,
+		sessionDir?: string,
+	): Promise<{ path: string; cwd: string } | undefined> {
+		try {
+			const files = sessionDir
+				? await findSessionFilesInDir(normalizePath(sessionDir))
+				: await findSessionFilesInAllProjects();
+			const matches = await findSessionsByIdPrefix(files, id);
+			return (
+				(await pickMostRecentlyActive(matches.filter((session) => session.id === id))) ??
+				(await pickMostRecentlyActive(matches))
+			);
+		} catch {
+			// Session discovery is best-effort, matching listAll().
+			return undefined;
+		}
+	}
+
+	/**
 	 * List all sessions for a directory.
 	 * @param cwd Working directory (used to compute default session directory)
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
@@ -1999,46 +2124,8 @@ export class SessionManager {
 			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal));
 		}
 
-		const sessionsDir = getSessionsDir();
-
 		try {
-			if (!existsSync(sessionsDir)) return [];
-			const entries = await readdir(sessionsDir, { withFileTypes: true });
-			const dirs = entries
-				.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-				.map((entry) => join(sessionsDir, entry.name));
-
-			const dirFiles = await mapWithConcurrency(
-				dirs,
-				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
-				async (dir) => {
-					try {
-						return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
-					} catch {
-						return [];
-					}
-				},
-				abortSignal,
-			);
-			const allFiles = dirFiles.flat();
-			const candidates = await mapWithConcurrency(
-				allFiles,
-				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
-				async (path): Promise<SessionFileCandidate> => {
-					try {
-						return { path, stats: await stat(path) };
-					} catch {
-						return { path };
-					}
-				},
-				abortSignal,
-			);
-			candidates.sort(
-				(a, b) =>
-					(b.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) - (a.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) ||
-					basename(b.path).localeCompare(basename(a.path)),
-			);
-
+			const candidates = await findSessionFilesInAllProjects(abortSignal);
 			const totalFiles = candidates.length;
 			let loaded = 0;
 			let firstCandidateLoaded = false;
