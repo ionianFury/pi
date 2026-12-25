@@ -16,7 +16,7 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 export type { ToolRenderers };
 
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
-import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
+import { ensurePngTranscoder, readTranscodedPngSize } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 
@@ -26,6 +26,11 @@ export interface ToolExecutionOptions {
 	showImages?: boolean;
 	imageWidthCells?: number;
 	outputPad?: number;
+	/**
+	 * Convert and send result images only once they are on screen, see `deferredPngSize` of pi-tui's ImageOptions. Only for
+	 * a component that stays in the component tree for as long as its lines are shown.
+	 */
+	deferImages?: boolean;
 }
 
 export class ToolExecutionComponent extends Container {
@@ -50,6 +55,7 @@ export class ToolExecutionComponent extends Container {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private outputPad: number;
+	private readonly deferImages: boolean;
 	private isPartial = true;
 	private toolDefinition?: ToolRenderers;
 	private ui: TUI;
@@ -83,6 +89,7 @@ export class ToolExecutionComponent extends Container {
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.outputPad = options.outputPad ?? 1;
+		this.deferImages = options.deferImages ?? false;
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -389,7 +396,14 @@ export class ToolExecutionComponent extends Container {
 									source.data,
 									source.mimeType,
 									{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
-									{ maxWidthCells: source.widthCells },
+									{
+										maxWidthCells: source.widthCells,
+										// The image of a partial result may be replaced before its turn to be converted.
+										deferredPngSize:
+											this.deferImages && !this.isPartial
+												? (readTranscodedPngSize(source.data, source.mimeType) ?? undefined)
+												: undefined,
+									},
 								);
 					if (source.mimeType !== "image/png") {
 						ensurePngTranscoder(() => {

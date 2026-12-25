@@ -120,6 +120,11 @@ function getExifOrientation(bytes: Uint8Array): number {
 	return readOrientationFromTiff(bytes, tiffOffset);
 }
 
+/** Whether applyExifOrientation() exchanges the width and height of the image. */
+export function exifOrientationSwapsSides(bytes: Uint8Array): boolean {
+	return getExifOrientation(bytes) >= 5;
+}
+
 type DstIndexFn = (x: number, y: number, w: number, h: number) => number;
 
 function rotate90(photon: Photon, image: PhotonImageType, dstIndex: DstIndexFn): PhotonImageType {

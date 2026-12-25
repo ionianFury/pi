@@ -1,11 +1,13 @@
 import {
 	allocateImageId,
+	type DeferredKittyImage,
 	getCapabilities,
 	getCellDimensions,
 	getImageDimensions,
 	getPngDimensions,
 	type ImageDimensions,
 	imageFallback,
+	renderDeferredKittyImage,
 	renderImage,
 } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
@@ -20,6 +22,32 @@ export type ImageTranscoder = (base64Data: string, mimeType: string) => string |
 let imageTranscoder: ImageTranscoder | undefined;
 // Backstop for callers that recreate Image instances. Keyed by source data, least recently used first.
 const pngCache = new Map<string, string | null>();
+/** PNG data of images converted once on screen, keyed by source data, oldest first. */
+const deferredPngCache = new Map<string, string>();
+/** Base64 characters kept in `deferredPngCache`, about ten screenshots. */
+const MAX_DEFERRED_PNG_CACHE_LENGTH = 24 * 1024 * 1024;
+
+/**
+ * Where an Image with `deferredPngSize` takes its data for Kitty from:
+ * - `now`: put it in the line, converting the image if needed. For renderers that write every line.
+ * - `when-drawn`: leave it out of the line. TuiAltScreen fills it in for lines on screen.
+ * - `if-ready`: put it in the line if that needs no conversion, else show the text fallback. For printing a transcript
+ *   that was rendered with `when-drawn`, whose unseen images would all have to be converted.
+ */
+export type ImageDataMode = "now" | "when-drawn" | "if-ready";
+
+let imageDataMode: ImageDataMode = "now";
+
+/** Run `render` with images that have `deferredPngSize` rendered in `mode`. */
+export function withImageDataMode<T>(mode: ImageDataMode, render: () => T): T {
+	const previous = imageDataMode;
+	imageDataMode = mode;
+	try {
+		return render();
+	} finally {
+		imageDataMode = previous;
+	}
+}
 
 /**
  * Register the converter used for non-PNG images on Kitty-protocol terminals, which only accept PNG.
@@ -28,6 +56,7 @@ const pngCache = new Map<string, string | null>();
 export function setImageTranscoder(transcoder: ImageTranscoder | undefined): void {
 	imageTranscoder = transcoder;
 	pngCache.clear();
+	deferredPngCache.clear();
 }
 
 function toPng(base64Data: string, mimeType: string): string | null {
@@ -50,20 +79,30 @@ export interface ImageOptions {
 	filename?: string;
 	/** Kitty image ID. If provided, reuses this ID (for animations/updates). */
 	imageId?: number;
+	/**
+	 * Size of the PNG this image is sent as. With it, TuiAltScreen converts and sends the image on Kitty terminals only
+	 * once it is on screen. The rendered lines then hold no data, so set it only for an Image that stays in the component
+	 * tree for as long as its lines are shown. Has no effect together with `imageId`.
+	 */
+	deferredPngSize?: ImageDimensions;
 }
 
-export class Image implements Component {
+export class Image implements Component, DeferredKittyImage {
 	private base64Data: string;
 	private mimeType: string;
 	private dimensions: ImageDimensions;
 	private theme: ImageTheme;
 	private options: ImageOptions;
 	private imageId?: number;
-	/** Converted PNG data for Kitty. Failures are not stored so a later transcoder can retry. */
-	private pngData?: string;
+	/**
+	 * Converted PNG data for Kitty. Null after convertToPng() failed, so that is not tried again. Failures while
+	 * rendering are not stored so a later transcoder can retry.
+	 */
+	private pngData?: string | null;
 
 	private cachedLines?: string[];
 	private cachedWidth?: number;
+	private cachedDataMode?: ImageDataMode;
 
 	constructor(
 		base64Data: string,
@@ -90,8 +129,37 @@ export class Image implements Component {
 		this.cachedWidth = undefined;
 	}
 
+	getPng(): string | null | undefined {
+		if (this.mimeType === "image/png") return this.base64Data;
+		return this.pngData === undefined ? deferredPngCache.get(this.base64Data) : this.pngData;
+	}
+
+	convertToPng(): void {
+		const png = imageTranscoder?.(this.base64Data, this.mimeType);
+		if (!png) {
+			this.pngData = null;
+			return;
+		}
+		deferredPngCache.set(this.base64Data, png);
+		let length = 0;
+		for (const kept of deferredPngCache.values()) length += kept.length;
+		for (const [source, kept] of deferredPngCache) {
+			if (length <= MAX_DEFERRED_PNG_CACHE_LENGTH || source === this.base64Data) break;
+			deferredPngCache.delete(source);
+			length -= kept.length;
+		}
+	}
+
+	private renderFallback(width: number): string {
+		const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
+		return truncateToWidth(this.theme.fallbackColor(fallback), width);
+	}
+
 	render(width: number): readonly string[] {
-		if (this.cachedLines && this.cachedWidth === width) {
+		const { deferredPngSize } = this.options;
+		// Any other image has its data in its lines in every mode, so they can be kept, joined or sent again.
+		const dataMode = deferredPngSize && this.options.imageId === undefined ? imageDataMode : "now";
+		if (this.cachedLines && this.cachedWidth === width && this.cachedDataMode === dataMode) {
 			return this.cachedLines;
 		}
 
@@ -104,14 +172,27 @@ export class Image implements Component {
 		let data: string | null = this.base64Data;
 		let dimensions = this.dimensions;
 		if (caps.images === "kitty" && this.mimeType !== "image/png") {
-			this.pngData ??= toPng(this.base64Data, this.mimeType) ?? undefined;
-			data = this.pngData ?? null;
+			if (dataMode === "now") this.pngData ??= this.getPng() ?? toPng(this.base64Data, this.mimeType) ?? undefined;
+			data = this.getPng() ?? null;
 			// Conversion may apply EXIF rotation, so prefer the PNG's own dimensions.
 			if (data) dimensions = getPngDimensions(data) ?? dimensions;
 		}
 		let lines: string[];
 
-		if (caps.images && data) {
+		if (
+			deferredPngSize &&
+			dataMode === "when-drawn" &&
+			caps.images === "kitty" &&
+			(this.mimeType === "image/png" || imageTranscoder)
+		) {
+			this.imageId ??= allocateImageId();
+			const { sequence, rows } = renderDeferredKittyImage(this, this.renderFallback(width), deferredPngSize, {
+				maxWidthCells: maxWidth,
+				maxHeightCells: maxHeight,
+				imageId: this.imageId,
+			});
+			lines = [sequence, ...Array<string>(rows - 1).fill("")];
+		} else if (caps.images && data) {
 			if (caps.images === "kitty" && this.imageId === undefined) {
 				this.imageId = allocateImageId();
 			}
@@ -151,16 +232,15 @@ export class Image implements Component {
 					lines.push(moveUp + result.sequence);
 				}
 			} else {
-				const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
-				lines = [truncateToWidth(this.theme.fallbackColor(fallback), width)];
+				lines = [this.renderFallback(width)];
 			}
 		} else {
-			const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
-			lines = [truncateToWidth(this.theme.fallbackColor(fallback), width)];
+			lines = [this.renderFallback(width)];
 		}
 
 		this.cachedLines = lines;
 		this.cachedWidth = width;
+		this.cachedDataMode = dataMode;
 
 		return lines;
 	}

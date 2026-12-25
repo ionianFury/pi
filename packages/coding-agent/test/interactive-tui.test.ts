@@ -1,14 +1,18 @@
-import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
+import type { Component, Terminal, TUI, TuiAltScreen, WheelScrollLines } from "@earendil-works/pi-tui";
 import {
 	Container,
 	Editor,
 	getKeybindings,
+	Image,
 	isViewportTUI,
+	resetCapabilitiesCache,
 	ScrollView,
+	setCapabilities,
+	setImageTranscoder,
 	setKeybindings,
 	Text,
 } from "@earendil-works/pi-tui";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
@@ -190,6 +194,80 @@ describe("createInteractiveTui", () => {
 
 		expect(stableUi.mode).toBe("fullscreen");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
+	});
+});
+
+// Converting every image that was never on screen would delay the exit or the editor by about 0.1 s each.
+describe("Images in a transcript printed from fullscreen", () => {
+	const png = Buffer.from("89504e470d0a1a0a0000000d494844520000003c0000001e", "hex").toString("base64");
+	const convert = vi.fn(() => png);
+	let terminal: RecordingTerminal;
+	let renderer: ReturnType<typeof createInteractiveTui>;
+
+	/** 30 JPEGs, with the last ones on screen and converted. */
+	beforeEach(async () => {
+		convert.mockClear();
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setImageTranscoder(convert);
+		terminal = new RecordingTerminal(60, 10);
+		renderer = createInteractiveTui({
+			tuiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: "/tmp",
+			terminal,
+		});
+		const transcript = new Container();
+		for (let index = 0; index < 30; index++) {
+			transcript.addChild(
+				new Image(
+					`jpeg${index}`,
+					"image/jpeg",
+					{ fallbackColor: (text) => text },
+					{ maxWidthCells: 20, deferredPngSize: { widthPx: 60, heightPx: 30 } },
+				),
+			);
+		}
+		renderer.addChild(transcript);
+		(renderer as TuiAltScreen).setLayoutRoot(new ScrollView(transcript, { follow: "end", primary: true }));
+		renderer.start();
+		await vi.waitFor(() => expect(terminal.writes.join("").split("\x1b_Ga=T")).toHaveLength(3));
+		expect(convert).toHaveBeenCalledTimes(2);
+		terminal.writes.length = 0;
+	});
+
+	afterEach(() => {
+		setImageTranscoder(undefined);
+		resetCapabilitiesCache();
+	});
+
+	function expectPrintedWithoutConversion(): void {
+		const printed = terminal.writes.join("");
+		expect(convert).toHaveBeenCalledTimes(2);
+		expect(printed.split("\x1b_Ga=T")).toHaveLength(3);
+		expect(printed.split("[Image: [image/jpeg]")).toHaveLength(29);
+	}
+
+	it("prints converted images and the text of the others on exit", () => {
+		const context: { renderer: typeof renderer } = Object.assign(Object.create(InteractiveMode.prototype), {
+			runtimeHost: {
+				session: {
+					settingsManager: { getFullscreenCopyOnSelect: () => true, getFullscreenWheelScrollLines: () => "auto" },
+				},
+			},
+			renderer,
+			ui: createInteractiveTuiReference((): typeof renderer => context.renderer),
+			options: { tuiMode: "fullscreen" as TuiMode },
+		});
+		const { stopInteractiveTui } = InteractiveMode.prototype as unknown as {
+			stopInteractiveTui(this: typeof context, fullscreenExitOutput: FullscreenExitOutput): void;
+		};
+		stopInteractiveTui.call(context, "transcript");
+		expectPrintedWithoutConversion();
+	});
+
+	it("prints converted images and the text of the others for the external editor", () => {
+		externalEditor.stopForExternalEditor(renderer);
+		expectPrintedWithoutConversion();
 	});
 });
 

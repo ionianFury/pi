@@ -5,6 +5,7 @@ import {
 	getAltScreenSearchMatchKey,
 } from "./alt-screen-search.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
+import { withImageDataMode } from "./components/image.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
 import { isKeyRelease } from "./keys.ts";
@@ -20,14 +21,18 @@ import {
 import { getLayoutNode } from "./layout-node.ts";
 import type { Terminal } from "./terminal.ts";
 import {
+	type DeferredKittyImage,
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
 	deleteKittyImage,
+	encodeKittyPlacement,
+	encodeKittyTransmission,
 	getCapabilities,
 	getKittyImagePlacement,
 	getKittyImagePlacementRows,
 	type ImageProtocol,
 	isImageLine,
+	replaceDeferredKittyImages,
 	setCapabilities,
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
@@ -40,6 +45,7 @@ import {
 	type OverlayHandle,
 	renderDeferredChild,
 	retargetMouseEvent,
+	SEGMENT_RESET,
 	TuiBase,
 	type TuiMouseButton,
 	type TuiMouseDispatchResult,
@@ -83,6 +89,8 @@ const DOUBLE_CLICK_INTERVAL_MS = 500;
 const COPY_ERROR_FLASH_DURATION_MS = 5000;
 /** Time for offscreen rows between two chances for input. A single child is not split, so one can take longer. */
 const OFFSCREEN_SLICE_MS = 8;
+/** Pause after scrolling before an image on screen is converted, so scrolling past images does not wait for them. */
+const IMAGE_CONVERSION_DELAY_MS = 50;
 // Regular mode delegates double-click selection to the terminal emulator. Fullscreen owns mouse selection,
 // so it uses iTerm2's default "characters considered part of a word" set:
 // https://github.com/gnachman/iTerm2/blob/7f4ff739721f95d0b93003d8701c4523a7edf261/sources/Settings/iTermPreferences.m#L743
@@ -90,7 +98,8 @@ const TERMINAL_WORD_SELECTION_JOINERS = new Set(["/", "-", "+", "\\", "~", "_", 
 const wordSegmenter = getWordSegmenter();
 
 interface CachedKittyImage {
-	transmissionGeneration: number;
+	/** Undefined for a deferred image, whose ID is never used for other data. */
+	transmissionGeneration?: number;
 	transmissionBytes: number;
 	estimatedDecodedBytes: number;
 }
@@ -233,6 +242,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities?: TerminalCapabilities;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
+	/** Images on screen that show their text fallback until they are converted. */
+	private imagesToConvert: DeferredKittyImage[] = [];
+	/** Set for the frame after a conversion, which has to draw the image although its line is the same. */
+	private imageConverted = false;
+	private imageConversionTimer?: NodeJS.Timeout;
+	private imageConversionDelay = IMAGE_CONVERSION_DELAY_MS;
+	/** Scroll position at the last view change. The pause starts over only when it moves. */
+	private imagePauseScrollTop = 0;
 	private selectionAnchor?: SelectionPoint;
 	private selectionFocus?: SelectionPoint;
 	private selectionGranularity: SelectionGranularity = "character";
@@ -407,6 +424,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.closeSearch();
 		clearImmediate(this.offscreenSlice);
 		this.offscreenSlice = undefined;
+		this.restartImageConversionPause();
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
 		this.stopScrollbarHover();
@@ -427,8 +445,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.terminal.write(`${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`);
 		} else {
 			const width = Math.max(1, this.terminal.columns);
-			const documentLines = this.resolveFakeCursors(this.render(width)).map((line) =>
-				line.replace(OSC133_ZONE_PREFIX, ""),
+			const documentLines = this.resolveFakeCursors(withImageDataMode("if-ready", () => this.render(width))).map(
+				(line) => line.replace(OSC133_ZONE_PREFIX, ""),
 			);
 			this.lastDocument = this.applyLineResets(documentLines.map((line) => line.replaceAll(CURSOR_MARKER, ""))).map(
 				(line) => (isImageLine(line) || visibleWidth(line) <= width ? line : sliceByColumn(line, 0, width, true)),
@@ -464,24 +482,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private prepareKittyScreen(screen: string[]): { lines: string[]; evictedImageDeletion: string } {
 		const visibleImageIds = new Set<number>();
-		const lines = screen.map((line) => {
-			const placement = getKittyImagePlacement(line);
-			if (!placement) return line;
-			visibleImageIds.add(placement.imageId);
+		const lines = screen
+			.map((line) => {
+				const placement = getKittyImagePlacement(line);
+				if (!placement) return line;
+				visibleImageIds.add(placement.imageId);
 
-			const cachedImage = this.uploadedKittyImages.get(placement.imageId);
-			const nextCachedImage = {
-				transmissionGeneration: placement.transmissionGeneration,
-				transmissionBytes: placement.transmissionBytes,
-				estimatedDecodedBytes: placement.estimatedDecodedBytes,
-			};
-			if (cachedImage) this.uploadedKittyImages.delete(placement.imageId);
-			this.uploadedKittyImages.set(placement.imageId, nextCachedImage);
+				const cachedImage = this.uploadedKittyImages.get(placement.imageId);
+				const nextCachedImage = {
+					transmissionGeneration: placement.transmissionGeneration,
+					transmissionBytes: placement.transmissionBytes,
+					estimatedDecodedBytes: placement.estimatedDecodedBytes,
+				};
+				if (cachedImage) this.uploadedKittyImages.delete(placement.imageId);
+				this.uploadedKittyImages.set(placement.imageId, nextCachedImage);
 
-			return cachedImage?.transmissionGeneration === placement.transmissionGeneration
-				? placement.replacementLine
-				: line;
-		});
+				return cachedImage?.transmissionGeneration === placement.transmissionGeneration
+					? placement.replacementLine
+					: line;
+			})
+			.map((line) => (isImageLine(line) ? this.drawDeferredKittyImages(line, visibleImageIds) : line));
 
 		let cachedOffscreenImageCount = 0;
 		let cachedOffscreenTransmissionBytes = 0;
@@ -510,6 +530,52 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			cachedOffscreenDecodedBytes -= cachedImage.estimatedDecodedBytes;
 		}
 		return { lines, evictedImageDeletion };
+	}
+
+	/** Put the data, a placement or the text fallback into the sequences of `line` that were rendered without data. */
+	private drawDeferredKittyImages(line: string, visibleImageIds: Set<number>): string {
+		return replaceDeferredKittyImages(line, ({ imageId, widthPx, heightPx, image: ref, fallback }, controls) => {
+			let upload = this.uploadedKittyImages.get(imageId);
+			let sequence = encodeKittyPlacement(controls);
+			if (!upload) {
+				const image = ref.deref();
+				const png = image?.getPng();
+				if (image && png === undefined) this.imagesToConvert.push(image);
+				if (!png) return fallback + SEGMENT_RESET;
+				upload = { transmissionBytes: png.length, estimatedDecodedBytes: widthPx * heightPx * 4 };
+				sequence = encodeKittyTransmission(controls, png);
+			}
+			visibleImageIds.add(imageId);
+			this.uploadedKittyImages.delete(imageId);
+			this.uploadedKittyImages.set(imageId, upload);
+			return sequence;
+		});
+	}
+
+	/** Convert one image on screen after a pause, then draw it. The others follow, each after another frame. */
+	private scheduleImageConversion(): void {
+		if (this.imagesToConvert.length === 0) this.imageConversionDelay = IMAGE_CONVERSION_DELAY_MS;
+		if (this.imageConversionTimer || this.imagesToConvert.length === 0) return;
+		this.imageConversionTimer = setTimeout(() => {
+			this.imageConversionTimer = undefined;
+			this.imageConversionDelay = 0;
+			this.imagesToConvert[0]?.convertToPng();
+			this.imageConverted = true;
+			super.requestViewRender();
+		}, this.imageConversionDelay);
+	}
+
+	private restartImageConversionPause(): void {
+		clearTimeout(this.imageConversionTimer);
+		this.imageConversionTimer = undefined;
+		this.imageConversionDelay = IMAGE_CONVERSION_DELAY_MS;
+	}
+
+	/** Every scroll comes through here. */
+	protected override requestViewRender(): void {
+		if (this.viewportTop !== this.imagePauseScrollTop) this.restartImageConversionPause();
+		this.imagePauseScrollTop = this.viewportTop;
+		super.requestViewRender();
 	}
 
 	protected override resetRenderState(): void {
@@ -1741,6 +1807,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 	}
 
+	/** Render components with the data of deferred images left out, for prepareKittyScreen() to fill in. */
+	private renderContent<T>(render: () => T): T {
+		return withImageDataMode(this.imageProtocol === "kitty" ? "when-drawn" : "now", render);
+	}
+
 	/** Render children put off by the last frame in short slices, then show their rows with one more frame. */
 	private scheduleOffscreenSlice(): void {
 		if (this.offscreenSlice || !this.currentLayout?.deferred.length) return;
@@ -1751,8 +1822,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const layout = this.currentLayout;
 			if (!layout?.deferred.length || layout.width !== this.terminal.columns) return;
 			const end = performance.now() + OFFSCREEN_SLICE_MS;
-			do renderDeferredChild(layout.deferred[this.nextDeferred++]!);
-			while (this.nextDeferred < layout.deferred.length && performance.now() < end);
+			this.renderContent(() => {
+				do renderDeferredChild(layout.deferred[this.nextDeferred++]!);
+				while (this.nextDeferred < layout.deferred.length && performance.now() < end);
+			});
 			if (this.nextDeferred < layout.deferred.length) this.scheduleOffscreenSlice();
 			else this.requestRender();
 		});
@@ -1774,10 +1847,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			!this.scrollbarDrag &&
 			!this.selectionPressActive &&
 			!this.getSelectionBounds();
-		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput, onScreenFirst);
-		if (this.refreshSearch(nextLayout)) {
-			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);
-		}
+		const nextLayout = this.renderContent(() => {
+			const layout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput, onScreenFirst);
+			if (!this.refreshSearch(layout)) return layout;
+			return renderLayoutFrame(root, width, height, requestViewRender, layout.renderCache);
+		});
 		// Resolve fake cursors before highlighting and compositing, which only track SGR codes
 		let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
 		screen = this.applySearchHighlights(screen, nextLayout);
@@ -1811,8 +1885,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				}
 				return false;
 			});
-		const imagesNeedRedraw = imageAnchorsNeedRedraw || imageCellsNeedRedraw;
+		const imagesNeedRedraw = imageAnchorsNeedRedraw || imageCellsNeedRedraw || this.imageConverted;
 		const redrawImages = fullRedraw || imagesNeedRedraw;
+		this.imageConverted = false;
+		if (redrawImages) this.imagesToConvert = [];
 		const hadUploadedKittyImages = this.uploadedKittyImages.size > 0;
 		const preparedKittyScreen =
 			redrawImages && this.imageProtocol === "kitty"
@@ -1877,5 +1953,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.currentLayout = nextLayout;
 		this.nextDeferred = 0;
 		this.scheduleOffscreenSlice();
+		this.scheduleImageConversion();
 	}
 }
