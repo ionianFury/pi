@@ -29,6 +29,7 @@ import {
 	DefaultPackageManager,
 	type PackageCommandOutput,
 	type PackageInstallFailure,
+	type PackageWorkMemory,
 	type PathMetadata,
 	type ProgressCallback,
 	type ResolvedResource,
@@ -318,6 +319,11 @@ export interface DefaultResourceLoaderOptions {
 	packageCommandOutput?: PackageCommandOutput;
 	/** Called when packages are installed or refreshed, e.g. to show `Installing npm:foo...`. */
 	onPackageProgress?: ProgressCallback;
+	/**
+	 * Package work shared with the host's other loaders. A new loader then skips it; reloading a loaded one clears
+	 * it. Default: nothing is shared, and every load refreshes temporary sources and retries failed installs.
+	 */
+	packageWorkMemory?: PackageWorkMemory;
 	additionalExtensionPaths?: string[];
 	additionalSkillPaths?: string[];
 	additionalPromptTemplatePaths?: string[];
@@ -358,6 +364,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private settingsManager: SettingsManager;
 	private eventBus: EventBus;
 	private packageManager: DefaultPackageManager;
+	private packageWorkMemory: PackageWorkMemory | undefined;
 	private additionalExtensionPaths: string[];
 	private additionalSkillPaths: string[];
 	private additionalPromptTemplatePaths: string[];
@@ -420,12 +427,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const factories = options.extensionFactories ?? [];
 		this.extensionFactories = factories.filter((input) => !isBuiltinExtension(input));
 		this.builtinExtensions = new Map(factories.filter(isBuiltinExtension).map((input) => [input.name, input]));
+		this.packageWorkMemory = options.packageWorkMemory;
 		this.packageManager = new DefaultPackageManager({
 			cwd: this.cwd,
 			agentDir: this.agentDir,
 			settingsManager: this.settingsManager,
 			builtinExtensions: [...this.builtinExtensions.keys()],
 			commandOutput: options.packageCommandOutput,
+			workMemory: this.packageWorkMemory,
 		});
 		this.packageManager.setProgressCallback(options.onPackageProgress);
 		this.additionalExtensionPaths = options.additionalExtensionPaths ?? [];
@@ -557,6 +566,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		if (this.loaded) {
 			clearExtensionCache();
+			this.packageWorkMemory?.clear();
 		}
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;

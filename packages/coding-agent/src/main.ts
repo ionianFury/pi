@@ -52,7 +52,7 @@ import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dis
 import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
-import type { ProgressEvent } from "./core/package-manager.ts";
+import { PackageWorkMemory, type ProgressEvent } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import {
@@ -807,6 +807,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			console.error(chalk.dim(event.message));
 		}
 	};
+	const packageWorkMemory = new PackageWorkMemory();
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -857,6 +858,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			resourceLoaderOptions: {
 				packageCommandOutput,
 				onPackageProgress,
+				packageWorkMemory,
 				additionalExtensionPaths: resolvedExtensionPaths,
 				additionalSkillPaths: resolvedSkillPaths,
 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
