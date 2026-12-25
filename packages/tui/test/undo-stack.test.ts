@@ -3,15 +3,15 @@ import { describe, it } from "node:test";
 import { UNDO_STACK_LIMIT, UndoStack } from "../src/undo-stack.ts";
 
 describe("UndoStack", () => {
-	it("returns detached snapshots, most recent first", () => {
+	it("returns the pushed snapshots themselves, most recent first", () => {
 		const stack = new UndoStack<{ lines: string[] }>();
-		const state = { lines: ["a"] };
-		stack.push(state);
-		state.lines.push("b");
-		stack.push(state);
+		const first = { lines: ["a"] };
+		const second = { lines: ["a", "b"] };
+		stack.push(first);
+		stack.push(second);
 
-		assert.deepStrictEqual(stack.pop(), { lines: ["a", "b"] });
-		assert.deepStrictEqual(stack.pop(), { lines: ["a"] });
+		assert.strictEqual(stack.pop(), second);
+		assert.strictEqual(stack.pop(), first);
 		assert.strictEqual(stack.pop(), undefined);
 	});
 

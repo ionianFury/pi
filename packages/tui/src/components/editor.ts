@@ -2069,7 +2069,12 @@ export class Editor implements Component, Focusable {
 	}
 
 	private pushUndoSnapshot(): void {
-		this.undoStack.push({ state: this.state, pastes: this.pastes, pasteCounter: this.pasteCounter });
+		// Edits change the line array and the paste map in place, so each snapshot has its own. The strings are shared.
+		this.undoStack.push({
+			state: { ...this.state, lines: [...this.state.lines] },
+			pastes: new Map(this.pastes),
+			pasteCounter: this.pasteCounter,
+		});
 	}
 
 	private undo(): void {
