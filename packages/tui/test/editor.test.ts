@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { type AutocompleteProvider, CombinedAutocompleteProvider } from "../src/autocomplete.ts";
 import { Editor, wordWrapLine } from "../src/components/editor.ts";
 import { FAKE_CURSOR_START, renderFakeCursor, type TUI } from "../src/tui.ts";
@@ -36,6 +38,9 @@ function applyCompletion(
 		cursorCol: cursorCol - prefix.length + item.value.length,
 	};
 }
+
+setFlagsFromString("--expose-gc");
+const collectGarbage = runInNewContext("gc") as () => void;
 
 async function flushAutocomplete(): Promise<void> {
 	await Promise.resolve();
@@ -4423,6 +4428,33 @@ describe("Editor component", () => {
 			editor.handleInput(`\x1b[200~${paste}\x1b[201~`);
 			editor.setText("replacement");
 			editor.handleInput("\x1b[45;5u"); // undo
+			editor.handleInput("\r");
+			assert.strictEqual(submitted, paste);
+		});
+
+		it("undo steps share the pasted text instead of each holding a copy", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			let submitted = "";
+			editor.onSubmit = (t) => {
+				submitted = t;
+			};
+			const paste = "a line of a pasted log\n".repeat(40_000).trim();
+			editor.handleInput(`\x1b[200~${paste}\x1b[201~`);
+			const marker = editor.getText();
+			collectGarbage();
+			const before = process.memoryUsage().heapUsed;
+
+			// Each space is an undo step.
+			for (let i = 0; i < 100; i++) {
+				editor.handleInput(" ");
+				editor.handleInput("w");
+			}
+			collectGarbage();
+			const grown = process.memoryUsage().heapUsed - before;
+			assert.ok(grown < paste.length, `100 undo steps grew the heap by ${grown} bytes`);
+
+			for (let i = 0; i < 100; i++) editor.handleInput("\x1b[45;5u"); // undo
+			assert.strictEqual(editor.getText(), marker);
 			editor.handleInput("\r");
 			assert.strictEqual(submitted, paste);
 		});
