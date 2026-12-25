@@ -25,7 +25,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const base = __dirname;
-fs.appendFileSync(path.join(base, "calls.log"), args.join(" ") + "\\n");
+// Reading the settings ("config list") is not package work.
+if (args[0] !== "config") fs.appendFileSync(path.join(base, "calls.log"), args.join(" ") + "\\n");
 const registry = JSON.parse(fs.readFileSync(path.join(base, "registry.json"), "utf8"));
 const globalRoot = path.join(base, "global");
 const parse = (spec) => /^(.+?)(?:@(.+))?$/.exec(spec);
