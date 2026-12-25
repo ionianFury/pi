@@ -321,6 +321,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				let websocketStarted = false;
 				let retriedWebSocketConnectionLimit = false;
 				let retriedMissingWebSocketContinuation = false;
+				let retriedUnansweredPing = false;
 				while (true) {
 					websocketStarted = false;
 					try {
@@ -343,6 +344,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							cacheSessionId,
 							accountId,
 							grammarToolInputProperties,
+							!retriedUnansweredPing,
 							options,
 						);
 
@@ -367,6 +369,10 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						}
 						if (!aborted && connectionLimitBeforeStart && !retriedWebSocketConnectionLimit) {
 							retriedWebSocketConnectionLimit = true;
+							continue;
+						}
+						if (!aborted && error instanceof WebSocketPongTimeoutError) {
+							retriedUnansweredPing = true;
 							continue;
 						}
 						if (aborted || (isCodexNonTransportError(error) && !connectionLimitBeforeStart)) {
@@ -885,13 +891,18 @@ const SESSION_WEBSOCKET_CACHE_TTL_MS = 5 * 60 * 1000;
 // The server closes a socket after 60 minutes, even mid-response, and the in-flight response is lost.
 // New requests open a fresh socket after 45 minutes, leaving 15 minutes for long responses.
 const SESSION_WEBSOCKET_MAX_AGE_MS = 45 * 60 * 1000;
+// How long a reused socket may leave a ping unanswered before it counts as dead. Slow links get twice their last
+// measured round trip if that is longer.
+const WEBSOCKET_PONG_TIMEOUT_MS = 5_000;
 
-type WebSocketEventType = "open" | "message" | "error" | "close";
+type WebSocketEventType = "open" | "message" | "error" | "close" | "pong";
 type WebSocketListener = (event: unknown) => void;
 
 interface WebSocketLike {
 	close(code?: number, reason?: string): void;
 	send(data: string): void;
+	/** Not in the WebSocket standard. Bun has it with a "pong" event; coding-agent adds both to undici's WebSocket. */
+	ping?(): void;
 	addEventListener(type: WebSocketEventType, listener: WebSocketListener): void;
 	removeEventListener(type: WebSocketEventType, listener: WebSocketListener): void;
 }
@@ -908,6 +919,10 @@ interface CachedWebSocketConnection {
 	createdAt: number;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	continuation?: CachedWebSocketContinuationState;
+	/** When the unanswered ping was sent; undefined when no ping is outstanding. */
+	pingSentAt?: number;
+	/** Round trip of the last answered ping; undefined until this connection has answered one. */
+	pingRoundTripMs?: number;
 }
 
 export interface OpenAICodexWebSocketDebugStats {
@@ -1056,6 +1071,20 @@ class WebSocketCloseError extends Error {
 		this.reason = options?.reason;
 		this.wasClean = options?.wasClean;
 	}
+}
+
+/** A reused socket answered neither the ping nor the request sent on it. */
+class WebSocketPongTimeoutError extends Error {
+	constructor(timeoutMs: number) {
+		super(`WebSocket did not answer a ping within ${timeoutMs}ms`);
+		this.name = "WebSocketPongTimeoutError";
+	}
+}
+
+function pingCachedWebSocket(entry: CachedWebSocketConnection): void {
+	if (!entry.socket.ping) return;
+	entry.pingSentAt = Date.now();
+	entry.socket.ping();
 }
 
 function getWebSocketReadyState(socket: WebSocketLike): number | undefined {
@@ -1242,6 +1271,13 @@ async function acquireWebSocket(
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
 	const entry: CachedWebSocketConnection = { socket, busy: true, createdAt: Date.now() };
+	if (socket.ping) {
+		socket.addEventListener("pong", () => {
+			if (entry.pingSentAt === undefined) return;
+			entry.pingRoundTripMs = Date.now() - entry.pingSentAt;
+			entry.pingSentAt = undefined;
+		});
+	}
 	accountEntries = websocketSessionCache.get(sessionId);
 	if (!accountEntries) {
 		accountEntries = new Map();
@@ -1328,6 +1364,7 @@ async function* parseWebSocket(
 	socket: WebSocketLike,
 	signal?: AbortSignal,
 	idleTimeoutMs?: number,
+	pingCheck?: { entry: CachedWebSocketConnection; timeoutMs: number },
 ): AsyncGenerator<Record<string, unknown>> {
 	const queue: Record<string, unknown>[] = [];
 	let pending: (() => void) | null = null;
@@ -1342,7 +1379,24 @@ async function* parseWebSocket(
 		resolve();
 	};
 
+	let pongTimer: ReturnType<typeof setTimeout> | undefined;
+	if (pingCheck) {
+		const { entry, timeoutMs } = pingCheck;
+		// Two timers in a row: once a blocked event loop continues, an expired timer can fire before a pong that has
+		// already arrived is read.
+		pongTimer = setTimeout(() => {
+			pongTimer = setTimeout(() => {
+				if (done || entry.pingSentAt === undefined) return;
+				failed = new WebSocketPongTimeoutError(timeoutMs);
+				done = true;
+				wake();
+			}, timeoutMs / 2);
+		}, timeoutMs / 2);
+	}
+
 	const onMessage: WebSocketListener = (event) => {
+		// Any message shows that the connection is alive.
+		clearTimeout(pongTimer);
 		void (async () => {
 			let text: string | null = null;
 			try {
@@ -1435,6 +1489,7 @@ async function* parseWebSocket(
 			throw new Error("WebSocket stream closed before response.completed");
 		}
 	} finally {
+		clearTimeout(pongTimer);
 		socket.removeEventListener("message", onMessage);
 		socket.removeEventListener("error", onError);
 		socket.removeEventListener("close", onClose);
@@ -1530,6 +1585,7 @@ async function processWebSocketStream(
 	cacheSessionId: string | undefined,
 	accountId: string,
 	grammarToolInputProperties: ReadonlyMap<string, string>,
+	checkReusedConnection: boolean,
 	options?: OpenAICodexResponsesOptions,
 ): Promise<void> {
 	const { socket, entry, reused, release } = await acquireWebSocket(
@@ -1565,12 +1621,20 @@ async function processWebSocketStream(
 			stats.lastPreviousResponseId = undefined;
 		}
 	}
+	// Only a connection that has answered a ping is checked: a server that never answers pings would otherwise get
+	// every slow request twice.
+	const pingCheck =
+		checkReusedConnection && reused && entry?.pingRoundTripMs !== undefined
+			? { entry, timeoutMs: Math.max(WEBSOCKET_PONG_TIMEOUT_MS, 2 * entry.pingRoundTripMs) }
+			: undefined;
 	try {
+		// The ping goes first, so uploading a large request does not delay the pong.
+		if (pingCheck) pingCachedWebSocket(pingCheck.entry);
 		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
 				mapCodexEvents(
-					parseWebSocket(socket, options?.signal, idleTimeoutMs),
+					parseWebSocket(socket, options?.signal, idleTimeoutMs, pingCheck),
 					output,
 					model,
 					options?.onProviderStreamEvent,
@@ -1602,6 +1666,8 @@ async function processWebSocketStream(
 				lastResponseItems: responseItems,
 			};
 		}
+		// Learn whether this connection answers pings, and how fast, before it is reused. Nothing waits for the pong.
+		if (keepConnection && entry && entry.pingRoundTripMs === undefined) pingCachedWebSocket(entry);
 	} catch (error) {
 		if (entry) {
 			entry.continuation = undefined;
