@@ -5,6 +5,7 @@ import { type Static, Type } from "typebox";
 import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
+import { markImageProcessed } from "../../utils/tool-result-images.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { findFile, readCandidates } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
@@ -283,10 +284,8 @@ export function createReadToolDefinition(
 							if (mimeType) {
 								// Read image as binary.
 								const buffer = await ops.readFile(absolutePath);
-								const processed = await processImage(buffer, mimeType, {
-									autoResizeImages,
-									resizeOptions: ctx?.model?.inputLimits?.images?.resize ?? fallbackResizeOptions,
-								});
+								const resizeOptions = ctx?.model?.inputLimits?.images?.resize ?? fallbackResizeOptions;
+								const processed = await processImage(buffer, mimeType, { autoResizeImages, resizeOptions });
 								// Name the file: after several reads the model cannot otherwise tell which image is which.
 								const shown = lookup.candidate.spelling;
 								if (!processed.ok) {
@@ -295,10 +294,13 @@ export function createReadToolDefinition(
 								} else {
 									let textNote = `Read image file ${shown} [${processed.mimeType}]`;
 									if (processed.hints.length > 0) textNote += `\n${processed.hints.join("\n")}`;
-									content = [
-										{ type: "text", text: textNote },
-										{ type: "image", data: processed.data, mimeType: processed.mimeType },
-									];
+									const image: ImageContent = {
+										type: "image",
+										data: processed.data,
+										mimeType: processed.mimeType,
+									};
+									markImageProcessed(image, autoResizeImages, resizeOptions);
+									content = [{ type: "text", text: textNote }, image];
 									if (ctx?.model && !ctx.model.input.includes("image")) {
 										details = { imageUnsupportedByModel: ctx.model.id };
 									}

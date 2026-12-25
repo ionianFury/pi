@@ -10,6 +10,28 @@ export interface NormalizeToolResultImagesOptions {
 	resizeOptions?: ModelImageResizeOptions;
 }
 
+interface ProcessedImage {
+	data: string;
+	mimeType: string;
+	autoResizeImages: boolean;
+	resizeOptions: ModelImageResizeOptions | undefined;
+}
+
+/** What a tool's own `processImage` call produced and with which settings, by image block. */
+const processedImages = new WeakMap<ImageContent, ProcessedImage>();
+
+/**
+ * Record that `block` holds the result of `processImage` with these settings, so that `normalizeToolResultImages` does
+ * not process it again. A block that is replaced or changed afterwards, or that meets other settings, still is.
+ */
+export function markImageProcessed(
+	block: ImageContent,
+	autoResizeImages: boolean,
+	resizeOptions: ModelImageResizeOptions | undefined,
+): void {
+	processedImages.set(block, { data: block.data, mimeType: block.mimeType, autoResizeImages, resizeOptions });
+}
+
 /**
  * Normalize image blocks returned by tool results.
  *
@@ -35,6 +57,17 @@ export async function normalizeToolResultImages(
 
 	for (const block of content) {
 		if (block.type !== "image") {
+			normalized.push(block);
+			continue;
+		}
+
+		const earlier = processedImages.get(block);
+		if (
+			earlier?.data === block.data &&
+			earlier.mimeType === block.mimeType &&
+			earlier.autoResizeImages === autoResizeImages &&
+			earlier.resizeOptions === options?.resizeOptions
+		) {
 			normalized.push(block);
 			continue;
 		}
