@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { convertToPng, loadPngTranscoder } from "../src/utils/image-convert.ts";
+import { convertToPng, loadPngTranscoder, readTranscodedPngSize } from "../src/utils/image-convert.ts";
 import { formatDimensionNote, resizeImage } from "../src/utils/image-resize.ts";
 import { resizeImageInProcess } from "../src/utils/image-resize-core.ts";
 import { loadPhoton } from "../src/utils/photon.ts";
@@ -65,16 +65,19 @@ function app1Segment(payload: Uint8Array): Buffer {
 	return segment;
 }
 
-function jpegWithXmpBeforeOrientation(): string {
+function jpegWithXmpBeforeOrientation(orientation = 6): string {
 	const jpeg = Buffer.from(TINY_JPEG_2X1, "base64");
 	const xmp = app1Segment(Buffer.from('http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x="adobe:ns:meta/"/>'));
-	const orientation6 = app1Segment(
+	const exif = app1Segment(
 		Buffer.concat([
 			Buffer.from("Exif\0\0"),
-			Buffer.from("49492a0008000000010012010300010000000600000000000000", "hex"),
+			Buffer.from(
+				`49492a000800000001001201030001000000${orientation.toString(16).padStart(2, "0")}00000000000000`,
+				"hex",
+			),
 		]),
 	);
-	return Buffer.concat([jpeg.subarray(0, 2), xmp, orientation6, jpeg.subarray(2)]).toString("base64");
+	return Buffer.concat([jpeg.subarray(0, 2), xmp, exif, jpeg.subarray(2)]).toString("base64");
 }
 
 describe("convertToPng", () => {
@@ -115,6 +118,40 @@ it("loadPngTranscoder converts synchronously to oriented PNG data", async () => 
 	const png = Buffer.from(transcoder(jpegWithXmpBeforeOrientation(), "image/jpeg")!, "base64");
 	expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1, 2]);
 	expect(transcoder(Buffer.from("not an image").toString("base64"), "image/jpeg")).toBeNull();
+});
+
+// Fullscreen reserves an image's rows from this size and converts the image only once it is on screen.
+describe("readTranscodedPngSize", () => {
+	async function expectSizeOfPng(base64Data: string, mimeType: string, widthPx: number, heightPx: number) {
+		const transcoder = (await loadPngTranscoder())!;
+		const png = Buffer.from(transcoder(base64Data, mimeType)!, "base64");
+		expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([widthPx, heightPx]);
+		expect(readTranscodedPngSize(base64Data, mimeType)).toEqual({ widthPx, heightPx });
+	}
+
+	it.each([1, 2, 3, 4])("is the header size for EXIF orientation %i", async (orientation) => {
+		await expectSizeOfPng(jpegWithXmpBeforeOrientation(orientation), "image/jpeg", 2, 1);
+	});
+
+	it.each([5, 6, 7, 8])("swaps the sides for EXIF orientation %i", async (orientation) => {
+		await expectSizeOfPng(jpegWithXmpBeforeOrientation(orientation), "image/jpeg", 1, 2);
+	});
+
+	it("reads JPEG, WebP and GIF headers", async () => {
+		const photon = (await loadPhoton())!;
+		const image = photon.PhotonImage.new_from_byteslice(await photoLikeJpeg(30, 20));
+		await expectSizeOfPng(Buffer.from(image.get_bytes_jpeg(80)).toString("base64"), "image/jpeg", 30, 20);
+		await expectSizeOfPng(Buffer.from(image.get_bytes_webp()).toString("base64"), "image/webp", 30, 20);
+		image.free();
+		// A 3x2 screen with one 1x1 frame.
+		const gif = "47494638396103000200800000ff0000ffffff2c00000000010001000002024401003b";
+		await expectSizeOfPng(Buffer.from(gif, "hex").toString("base64"), "image/gif", 3, 2);
+	});
+
+	it("is unknown for data that does not match its type", () => {
+		expect(readTranscodedPngSize(TINY_PNG, "image/jpeg")).toBeNull();
+		expect(readTranscodedPngSize("", "image/webp")).toBeNull();
+	});
 });
 
 describe("resizeImage", () => {

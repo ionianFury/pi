@@ -43,10 +43,12 @@ export { Editor, type EditorOptions, type EditorTheme } from "./components/edito
 export { HStack } from "./components/h-stack.ts";
 export {
 	Image,
+	type ImageDataMode,
 	type ImageOptions,
 	type ImageTheme,
 	type ImageTranscoder,
 	setImageTranscoder,
+	withImageDataMode,
 } from "./components/image.ts";
 export { Input } from "./components/input.ts";
 export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";

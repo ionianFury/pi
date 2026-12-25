@@ -252,7 +252,7 @@ export function getImageLineExtent(line: string): ImageLineExtent | undefined {
 		const columnValue = /(?:^|,)c=(\d+)(?:,|$)/.exec(controls)?.[1];
 		const columns =
 			columnValue === undefined
-				? getRegisteredKittyImageMetadataFromControls(controls)?.columns
+				? getKittyImageMetadataFromControls(controls)?.columns
 				: Number.parseInt(columnValue, 10);
 		const startCol = visibleWidth(line.slice(0, kittyStart));
 		const rows = getKittyImagePlacementRows(line) ?? 1;
@@ -290,6 +290,8 @@ export function allocateImageId(): number {
 	return Math.floor(Math.random() * 0x7fffffff) + 1;
 }
 
+const KITTY_CHUNK_SIZE = 4096;
+
 export function encodeKitty(
 	base64Data: string,
 	options: {
@@ -300,8 +302,6 @@ export function encodeKitty(
 		moveCursor?: boolean;
 	} = {},
 ): string {
-	const CHUNK_SIZE = 4096;
-
 	const params: string[] = ["a=T", "f=100", "q=2"];
 
 	if (options.moveCursor === false) params.push("C=1");
@@ -309,8 +309,13 @@ export function encodeKitty(
 	if (options.rows) params.push(`r=${options.rows}`);
 	if (options.imageId) params.push(`i=${options.imageId}`);
 
-	if (base64Data.length <= CHUNK_SIZE) {
-		return `\x1b_G${params.join(",")};${base64Data}\x1b\\`;
+	return encodeKittyTransmission(params.join(","), base64Data);
+}
+
+/** The command that sends `base64Data` with `controls`, in chunks if it is long. */
+export function encodeKittyTransmission(controls: string, base64Data: string): string {
+	if (base64Data.length <= KITTY_CHUNK_SIZE) {
+		return `\x1b_G${controls};${base64Data}\x1b\\`;
 	}
 
 	const chunks: string[] = [];
@@ -318,11 +323,11 @@ export function encodeKitty(
 	let isFirst = true;
 
 	while (offset < base64Data.length) {
-		const chunk = base64Data.slice(offset, offset + CHUNK_SIZE);
-		const isLast = offset + CHUNK_SIZE >= base64Data.length;
+		const chunk = base64Data.slice(offset, offset + KITTY_CHUNK_SIZE);
+		const isLast = offset + KITTY_CHUNK_SIZE >= base64Data.length;
 
 		if (isFirst) {
-			chunks.push(`\x1b_G${params.join(",")},m=1;${chunk}\x1b\\`);
+			chunks.push(`\x1b_G${controls},m=1;${chunk}\x1b\\`);
 			isFirst = false;
 		} else if (isLast) {
 			chunks.push(`\x1b_Gm=0;${chunk}\x1b\\`);
@@ -330,7 +335,7 @@ export function encodeKitty(
 			chunks.push(`\x1b_Gm=1;${chunk}\x1b\\`);
 		}
 
-		offset += CHUNK_SIZE;
+		offset += KITTY_CHUNK_SIZE;
 	}
 
 	return chunks.join("");
@@ -396,6 +401,21 @@ export interface KittyImageMetadata extends ImageCellSize {
 	heightPx: number;
 }
 
+/** An image whose line holds no data. TuiAltScreen asks for the data when it draws the line. */
+export interface DeferredKittyImage {
+	/** PNG data as base64, null if the image cannot be converted, undefined if it has to be converted first. */
+	getPng(): string | null | undefined;
+	/** Convert the image, after which getPng() returns the data or null. */
+	convertToPng(): void;
+}
+
+interface DeferredKittyImageMetadata extends KittyImageMetadata {
+	/** Weak, so this does not keep the images of closed sessions. */
+	readonly image: WeakRef<DeferredKittyImage>;
+	/** Text to draw while there is no data. */
+	readonly fallback: string;
+}
+
 interface RegisteredKittyImageMetadata extends KittyImageMetadata {
 	transmissionGeneration: number;
 }
@@ -411,6 +431,9 @@ export interface KittyImagePlacement {
 }
 
 const kittyImageMetadata = new Map<number, RegisteredKittyImageMetadata>();
+// Not limited in number like the others: without its entry, a line that holds no data cannot be drawn.
+const deferredKittyImages = new Map<number, DeferredKittyImageMetadata>();
+const collectedKittyImages = new FinalizationRegistry<number>((imageId) => deferredKittyImages.delete(imageId));
 let kittyTransmissionGeneration = 0;
 // Tallest registered image. Bounds backward searches for image lines above a
 // viewport: no image line further up than this can reach into it.
@@ -432,14 +455,14 @@ export function getMaxKittyImageRows(): number {
 	return maxKittyImageRows;
 }
 
-function getRegisteredKittyImageMetadataFromControls(controls: string): RegisteredKittyImageMetadata | undefined {
+function getKittyImageIdFromControls(controls: string): number | undefined {
 	const imageId = /(?:^|,)i=(\d+)(?:,|$)/.exec(controls)?.[1];
-	return imageId === undefined ? undefined : kittyImageMetadata.get(Number.parseInt(imageId, 10));
+	return imageId === undefined ? undefined : Number.parseInt(imageId, 10);
 }
 
-function getRegisteredKittyImageMetadata(line: string): RegisteredKittyImageMetadata | undefined {
-	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
-	return controls === undefined ? undefined : getRegisteredKittyImageMetadataFromControls(controls);
+function getKittyImageMetadataFromControls(controls: string): KittyImageMetadata | undefined {
+	const imageId = getKittyImageIdFromControls(controls);
+	return imageId === undefined ? undefined : (deferredKittyImages.get(imageId) ?? kittyImageMetadata.get(imageId));
 }
 
 function getExplicitKittyImageRows(controls: string): number | undefined {
@@ -454,7 +477,8 @@ function getKittyImageRowsFromControls(controls: string, fallbackRows: number): 
 }
 
 export function getKittyImageMetadata(line: string): KittyImageMetadata | undefined {
-	const metadata = getRegisteredKittyImageMetadata(line);
+	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
+	const metadata = controls === undefined ? undefined : getKittyImageMetadataFromControls(controls);
 	if (!metadata) return undefined;
 	return {
 		imageId: metadata.imageId,
@@ -491,14 +515,54 @@ export function getKittyImagePlacementRows(line: string): number | undefined {
 	if (controls === undefined) return undefined;
 	const explicitRows = getExplicitKittyImageRows(controls);
 	if (explicitRows !== undefined) return explicitRows;
-	return getRegisteredKittyImageMetadataFromControls(controls)?.rows;
+	return getKittyImageMetadataFromControls(controls)?.rows;
+}
+
+/** The command that shows an image again whose data was sent with `controls`. */
+export function encodeKittyPlacement(controls: string): string {
+	const placementControls = controls
+		.split(",")
+		.filter((control) => KITTY_PLACEMENT_CONTROL_KEYS.has(control.split("=", 1)[0] ?? ""));
+	return `\x1b_Ga=p,q=2,${placementControls.join(",")}\x1b\\`;
+}
+
+/**
+ * Lay out `image` like {@link renderImage}, but leave its data out of the sequence. The line cannot be written as it is:
+ * see {@link replaceDeferredKittyImages}. `imageId` must not be used for another image.
+ */
+export function renderDeferredKittyImage(
+	image: DeferredKittyImage,
+	fallback: string,
+	imageDimensions: ImageDimensions,
+	options: { maxWidthCells: number; maxHeightCells: number; imageId: number },
+): { sequence: string; rows: number } {
+	const { maxWidthCells, maxHeightCells, imageId } = options;
+	const size = calculateImageCellSize(imageDimensions, maxWidthCells, maxHeightCells, getCellDimensions(), true);
+	maxKittyImageRows = Math.max(maxKittyImageRows, size.rows);
+	if (!deferredKittyImages.has(imageId)) collectedKittyImages.register(image, imageId);
+	deferredKittyImages.set(imageId, { ...size, ...imageDimensions, imageId, image: new WeakRef(image), fallback });
+	return { sequence: encodeKitty("", { ...size, imageId, moveCursor: false }), rows: size.rows };
+}
+
+/** Replace each sequence in `line` that holds no data by what `draw` returns for its image. */
+export function replaceDeferredKittyImages(
+	line: string,
+	draw: (metadata: DeferredKittyImageMetadata, controls: string) => string,
+): string {
+	return line.replace(/\x1b_G([^;\x1b]*);\x1b\\/g, (sequence: string, controls: string) => {
+		const imageId = getKittyImageIdFromControls(controls);
+		const metadata = imageId === undefined ? undefined : deferredKittyImages.get(imageId);
+		return metadata ? draw(metadata, controls) : sequence;
+	});
 }
 
 /** Build a placement-only command for an image line emitted by {@link renderImage}. */
 export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = /\x1b_G([^;]*);/.exec(line);
+	// A sequence without data is for replaceDeferredKittyImages(), also if the image was once sent with its data.
+	const match = /\x1b_G([^;]*);(?!\x1b)/.exec(line);
 	if (!match) return undefined;
-	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
+	const imageId = getKittyImageIdFromControls(match[1]);
+	const metadata = imageId === undefined ? undefined : kittyImageMetadata.get(imageId);
 	if (!metadata) return undefined;
 
 	let commandStart = match.index;
@@ -516,10 +580,7 @@ export function getKittyImagePlacement(line: string): KittyImagePlacement | unde
 		commandControls = line.slice(commandStart + KITTY_PREFIX.length, controlsEnd);
 	}
 
-	const controls = match[1]
-		.split(",")
-		.filter((control) => KITTY_PLACEMENT_CONTROL_KEYS.has(control.split("=", 1)[0] ?? ""));
-	const sequence = `\x1b_Ga=p,q=2,${controls.join(",")}\x1b\\`;
+	const sequence = encodeKittyPlacement(match[1]);
 	return {
 		imageId: metadata.imageId,
 		transmissionGeneration: metadata.transmissionGeneration,

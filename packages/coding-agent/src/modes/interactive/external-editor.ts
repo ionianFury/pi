@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type TUI, TuiMainScreen } from "@earendil-works/pi-tui";
+import { type TUI, TuiMainScreen, withImageDataMode } from "@earendil-works/pi-tui";
 import { stripBom } from "../../utils/text.ts";
 
 export interface ExternalEditorOptions {
@@ -24,7 +24,7 @@ export function stopForExternalEditor(tui: TUI): void {
 	tui.stop({ preserveScreen: true });
 	const transcript = new TuiMainScreen(tui.terminal, tui.getShowHardwareCursor());
 	for (const child of tui.children) transcript.addChild(child);
-	transcript.renderNow(true);
+	withImageDataMode("if-ready", () => transcript.renderNow(true));
 	transcript.stop();
 }
 

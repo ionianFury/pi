@@ -1,5 +1,11 @@
-import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "@earendil-works/pi-tui";
-import { applyExifOrientation } from "./exif-orientation.ts";
+import {
+	getCapabilities,
+	getImageDimensions,
+	type ImageDimensions,
+	type ImageTranscoder,
+	setImageTranscoder,
+} from "@earendil-works/pi-tui";
+import { applyExifOrientation, exifOrientationSwapsSides } from "./exif-orientation.ts";
 import { loadPhoton } from "./photon.ts";
 
 type Photon = NonNullable<Awaited<ReturnType<typeof loadPhoton>>>;
@@ -65,6 +71,13 @@ export async function loadPngTranscoder(): Promise<ImageTranscoder | undefined> 
 		const pngBytes = encodePng(photon, new Uint8Array(Buffer.from(base64Data, "base64")));
 		return pngBytes ? Buffer.from(pngBytes).toString("base64") : null;
 	};
+}
+
+/** The size of the PNG that a PNG transcoder makes of an image, or null if the image header cannot be read. */
+export function readTranscodedPngSize(base64Data: string, mimeType: string): ImageDimensions | null {
+	const size = getImageDimensions(base64Data, mimeType);
+	if (!size || !exifOrientationSwapsSides(Buffer.from(base64Data, "base64"))) return size;
+	return { widthPx: size.heightPx, heightPx: size.widthPx };
 }
 
 let pngTranscoderLoad: Promise<boolean> | undefined;

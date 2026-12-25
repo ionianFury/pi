@@ -54,6 +54,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	visibleWidth,
+	withImageDataMode,
 } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { spawn } from "child_process";
@@ -1051,7 +1052,8 @@ export class InteractiveMode {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
 			this.switchTuiMode("regular", false, false);
-			this.renderer.renderNow();
+			// Fullscreen converts only images it shows; converting the others now would delay the exit by about 0.1 s each.
+			withImageDataMode("if-ready", () => this.renderer.renderNow());
 		}
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
@@ -3803,6 +3805,7 @@ export class InteractiveMode {
 										showImages: this.settingsManager.getShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 										outputPad: this.outputPad,
+										deferImages: true,
 									},
 									this.getRegisteredToolDefinition(content.name),
 									this.ui,
@@ -3882,6 +3885,7 @@ export class InteractiveMode {
 							showImages: this.settingsManager.getShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 							outputPad: this.outputPad,
+							deferImages: true,
 						},
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
@@ -4343,6 +4347,7 @@ export class InteractiveMode {
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 								outputPad: this.outputPad,
+								deferImages: true,
 							},
 							this.getRegisteredToolDefinition(content.name),
 							this.ui,
