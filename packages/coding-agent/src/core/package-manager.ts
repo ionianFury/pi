@@ -77,6 +77,25 @@ function getNonInteractiveGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 		GIT_SSH_COMMAND: env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
 	};
 }
+
+/**
+ * Environment for installs that startup waits for: one retry after 1 s, and 60 s for a silent server. By default,
+ * npm and pnpm wait 10 s and 60 s between three attempts, and npm and Bun 5 minutes for a silent server.
+ * fetch-timeout can also limit a whole metadata download, so it must stay long enough for a slow connection. pnpm's
+ * default already is 60 s.
+ */
+const STARTUP_INSTALL_ENV: NodeJS.ProcessEnv = {
+	npm_config_fetch_retries: "1",
+	npm_config_fetch_retry_mintimeout: "1000",
+	npm_config_fetch_retry_maxtimeout: "1000",
+	npm_config_fetch_timeout: "60000",
+	pnpm_config_fetch_retries: "1",
+	pnpm_config_fetch_retry_mintimeout: "1000",
+	pnpm_config_fetch_retry_maxtimeout: "1000",
+	BUN_CONFIG_HTTP_RETRY_COUNT: "1",
+	BUN_CONFIG_HTTP_IDLE_TIMEOUT: "60",
+};
+
 const UPDATE_CHECK_CONCURRENCY = 4;
 const GIT_UPDATE_CONCURRENCY = 4;
 
@@ -1600,13 +1619,14 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
+	/** Install a missing source while startup or a reload waits for it. */
 	private async installParsedSource(parsed: ParsedSource, scope: SourceScope): Promise<void> {
 		if (parsed.type === "npm") {
-			await this.installNpm(parsed, scope, scope === "temporary");
+			await this.installNpm(parsed, scope, scope === "temporary", { startup: true });
 			return;
 		}
 		if (parsed.type === "git") {
-			await this.installGit(parsed, scope);
+			await this.installGit(parsed, scope, { startup: true });
 			return;
 		}
 	}
@@ -2021,9 +2041,26 @@ export class DefaultPackageManager implements PackageManager {
 		return wrappedPackageManagers[0] ?? directCommand;
 	}
 
-	private async runNpmCommand(args: string[], options?: { cwd?: string }): Promise<void> {
+	private async runNpmCommand(args: string[], options?: { cwd?: string; env?: NodeJS.ProcessEnv }): Promise<void> {
 		const npmCommand = this.getNpmCommand();
 		await this.runCommand(npmCommand.command, [...npmCommand.args, ...args], options);
+	}
+
+	/** STARTUP_INSTALL_ENV, or undefined if the user configured fetch settings for the package manager in any way. */
+	private async getStartupInstallEnv(cwd: string): Promise<NodeJS.ProcessEnv | undefined> {
+		// Bun reads these settings only from its environment, where the user's values win when the command is spawned.
+		if (this.getPackageManagerName() === "bun") return STARTUP_INSTALL_ENV;
+		const npmCommand = this.getNpmCommand();
+		try {
+			// Lists configured values without defaults, as `fetch-retries = 5` (npm) or `"fetchRetries": 5` (pnpm).
+			const config = await this.runCommandCapture(npmCommand.command, [...npmCommand.args, "config", "list"], {
+				cwd,
+				timeoutMs: NETWORK_TIMEOUT_MS,
+			});
+			return /^\W*fetch[-A-Z]/m.test(config) ? undefined : STARTUP_INSTALL_ENV;
+		} catch {
+			return undefined;
+		}
 	}
 
 	private getGitDependencyInstallArgs(): string[] {
@@ -2076,10 +2113,16 @@ export class DefaultPackageManager implements PackageManager {
 		return ["install", ...specs, "--prefix", installRoot, "--legacy-peer-deps", "--no-audit", "--no-fund"];
 	}
 
-	private async installNpm(source: NpmSource, scope: SourceScope, temporary: boolean): Promise<void> {
+	private async installNpm(
+		source: NpmSource,
+		scope: SourceScope,
+		temporary: boolean,
+		options?: { startup: boolean },
+	): Promise<void> {
 		const installRoot = this.getNpmInstallRoot(scope, temporary);
 		this.ensureNpmProject(installRoot);
-		await this.runNpmCommand(this.getNpmInstallArgs([source.spec], installRoot));
+		const env = options?.startup ? await this.getStartupInstallEnv(installRoot) : undefined;
+		await this.runNpmCommand(this.getNpmInstallArgs([source.spec], installRoot), env && { env });
 	}
 
 	private async uninstallNpm(source: NpmSource, scope: SourceScope): Promise<void> {
@@ -2101,7 +2144,7 @@ export class DefaultPackageManager implements PackageManager {
 		await this.runNpmCommand(args);
 	}
 
-	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
+	private async installGit(source: GitSource, scope: SourceScope, options?: { startup: boolean }): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (existsSync(targetDir)) {
 			if (source.ref) {
@@ -2126,7 +2169,8 @@ export class DefaultPackageManager implements PackageManager {
 			}
 			const packageJsonPath = join(targetDir, "package.json");
 			if (existsSync(packageJsonPath)) {
-				await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir });
+				const env = options?.startup ? await this.getStartupInstallEnv(targetDir) : undefined;
+				await this.runNpmCommand(this.getGitDependencyInstallArgs(), { cwd: targetDir, ...(env && { env }) });
 			}
 		} catch (error) {
 			rmSync(targetDir, { recursive: true, force: true });
@@ -2904,8 +2948,12 @@ export class DefaultPackageManager implements PackageManager {
 		};
 	}
 
-	private spawnCommand(command: string, args: string[], options?: { cwd?: string }): ChildProcess {
-		const env = getEnv();
+	private spawnCommand(
+		command: string,
+		args: string[],
+		options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+	): ChildProcess {
+		const env = { ...options?.env, ...getEnv() };
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: isStdoutTakenOver() ? ["ignore", 2, 2] : "inherit",
@@ -2973,7 +3021,12 @@ export class DefaultPackageManager implements PackageManager {
 		});
 	}
 
-	private runCommand(command: string, args: string[], options?: { cwd?: string }): Promise<void> {
+	/** Run a command. Variables in `options.env` apply only where the user's environment does not set them. */
+	private runCommand(
+		command: string,
+		args: string[],
+		options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+	): Promise<void> {
 		if (this.commandOutput === "capture") {
 			return this.runCommandCaptured(command, args, options);
 		}
@@ -2994,11 +3047,15 @@ export class DefaultPackageManager implements PackageManager {
 	 * Run a command without touching the terminal: output is piped and git and ssh cannot prompt.
 	 * Only the end of the output is kept, for the error message.
 	 */
-	private async runCommandCaptured(command: string, args: string[], options?: { cwd?: string }): Promise<void> {
+	private async runCommandCaptured(
+		command: string,
+		args: string[],
+		options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+	): Promise<void> {
 		const child = spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: getNonInteractiveGitEnv(getEnv()),
+			env: getNonInteractiveGitEnv({ ...options?.env, ...getEnv() }),
 		});
 		let output = "";
 		const append = (chunk: Buffer) => {

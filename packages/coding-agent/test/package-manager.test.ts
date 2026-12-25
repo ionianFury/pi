@@ -36,7 +36,7 @@ class MockSpawnedProcess extends EventEmitter {
 }
 
 interface PackageManagerInternals {
-	runCommand(command: string, args: string[], options?: { cwd?: string }): Promise<void>;
+	runCommand(command: string, args: string[], options?: { cwd?: string; env?: NodeJS.ProcessEnv }): Promise<void>;
 	getPackageManagerName(): string;
 	getGitDependencyInstallArgs(): string[];
 	runCommandCapture(
@@ -2697,6 +2697,127 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			await expect(packageManager.resolve(async () => "error")).rejects.toThrow(
 				"Missing source: npm:missing-package",
 			);
+		});
+	});
+
+	describe("installs that startup waits for", () => {
+		const limits = {
+			npm: {
+				npm_config_fetch_retries: "1",
+				npm_config_fetch_retry_mintimeout: "1000",
+				npm_config_fetch_retry_maxtimeout: "1000",
+				npm_config_fetch_timeout: "60000",
+			},
+			// No fetch-timeout: pnpm counts the whole request, so a value below its default stops slow downloads.
+			pnpm: {
+				pnpm_config_fetch_retries: "1",
+				pnpm_config_fetch_retry_mintimeout: "1000",
+				pnpm_config_fetch_retry_maxtimeout: "1000",
+			},
+			bun: { BUN_CONFIG_HTTP_RETRY_COUNT: "1", BUN_CONFIG_HTTP_IDLE_TIMEOUT: "60" },
+		};
+		type PackageManagerName = keyof typeof limits;
+
+		/**
+		 * Configure a package manager that prints `config` for `config list`, and otherwise installs nothing, records
+		 * its fetch settings and exits with `exitCode`. Returns the recorded settings of each run.
+		 */
+		const useFakePackageManager = (name: PackageManagerName, options?: { config?: string; exitCode?: number }) => {
+			const script = join(tempDir, name);
+			const log = join(tempDir, "runs.jsonl");
+			writeFileSync(
+				script,
+				`const args = process.argv.slice(2);
+if (args[0] === "config") { process.stdout.write(${JSON.stringify(options?.config ?? "")}); process.exit(0); }
+if (args[0] === "root") process.exit(1);
+const own = Object.entries(process.env).filter(([key]) => /^(${name}_config_fetch|BUN_CONFIG_HTTP)/.test(key));
+const env = Object.fromEntries(own.filter(([key]) => key.startsWith("BUN") === ${name === "bun"}));
+require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(env) + "\\n");
+process.exit(${options?.exitCode ?? 0});`,
+			);
+			settingsManager = SettingsManager.inMemory({ npmCommand: [process.execPath, script] });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+			return () =>
+				readFileSync(log, "utf-8")
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line) as Record<string, string>);
+		};
+
+		beforeEach(() => {
+			for (const key of Object.keys({ ...limits.npm, ...limits.pnpm, ...limits.bun })) vi.stubEnv(key, undefined);
+		});
+
+		it.each<PackageManagerName>(["npm", "pnpm", "bun"])("limits how long %s waits for the registry", async (name) => {
+			const runs = useFakePackageManager(name);
+			settingsManager.setProjectPackages(["npm:missing-package"]);
+
+			await packageManager.resolve();
+
+			expect(runs()).toEqual([limits[name]]);
+		});
+
+		it("limits the dependency install of a missing git package", async () => {
+			const runs = useFakePackageManager("npm");
+			const internals = packageManager as unknown as PackageManagerInternals;
+			const runCommand = internals.runCommand.bind(packageManager);
+			vi.spyOn(internals, "runCommand").mockImplementation(async (command, args, options) => {
+				if (command !== "git") return runCommand(command, args, options);
+				mkdirSync(args[2], { recursive: true });
+				writeFileSync(join(args[2], "package.json"), "{}");
+			});
+			settingsManager.setProjectPackages(["git:github.com/user/repo"]);
+
+			await packageManager.resolve();
+
+			expect(runs()).toEqual([limits.npm]);
+		});
+
+		it("still reports the package that failed to install", async () => {
+			const runs = useFakePackageManager("npm", { exitCode: 1 });
+			settingsManager.setProjectPackages(["npm:first-package", "npm:second-package"]);
+
+			const result = await packageManager.resolve();
+
+			expect(runs()).toEqual([limits.npm, limits.npm]);
+			expect(result.installFailures?.map(({ source }) => source)).toEqual([
+				"npm:first-package",
+				"npm:second-package",
+			]);
+			expect(result.installFailures?.[0].message).toContain("failed with code 1");
+		});
+
+		it("keeps the package manager's defaults for install and update", async () => {
+			const runs = useFakePackageManager("npm");
+			settingsManager.setProjectPackages(["npm:missing-package"]);
+
+			await packageManager.install("npm:other-package");
+			await packageManager.update();
+
+			expect(runs()).toEqual([{}, {}]);
+		});
+
+		it.each<[PackageManagerName, string]>([
+			["npm", '; "user" config from /home/me/.npmrc\n\nfetch-retries = 5\n'],
+			["npm", '; "user" config from /home/me/.npmrc\n\n; fetch-timeout = 5 ; overridden by env\n'],
+			["pnpm", '{\n  "fetchRetries": 5,\n  "registry": "https://registry.example.com/"\n}\n'],
+		])("leaves %s alone when the user configured fetch settings: %j", async (name, config) => {
+			const runs = useFakePackageManager(name, { config });
+			settingsManager.setProjectPackages(["npm:missing-package"]);
+
+			await packageManager.resolve();
+
+			expect(runs()).toEqual([{}]);
+		});
+
+		it("keeps the Bun settings of the user's environment", async () => {
+			const runs = useFakePackageManager("bun");
+			vi.stubEnv("BUN_CONFIG_HTTP_IDLE_TIMEOUT", "300");
+			settingsManager.setProjectPackages(["npm:missing-package"]);
+
+			await packageManager.resolve();
+
+			expect(runs()).toEqual([{ ...limits.bun, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "300" }]);
 		});
 	});
 
