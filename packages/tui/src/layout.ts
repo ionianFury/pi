@@ -2,7 +2,7 @@ import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
+import { type Component, CURSOR_MARKER, compositeTuiLine, type DeferredChild } from "./tui.ts";
 import {
 	extractAnsiCode,
 	getActiveBackgroundAnsi,
@@ -42,6 +42,8 @@ export interface LayoutFrame {
 	height: number;
 	lines: string[];
 	primaryScrollView?: ScrollView;
+	/** Children of the primary scroll view put off by this frame, nearest to the screen first; see `onScreenFirst`. */
+	deferred: readonly DeferredChild[];
 	/** Output of every component this frame rendered; pass it to a later frame whose content did not change. */
 	renderCache: LayoutRenderCache;
 }
@@ -62,6 +64,8 @@ interface LayoutContext {
 	reusableOutput: LayoutRenderCache | undefined;
 	requestRender: () => void;
 	primaryScrollView: ScrollView | undefined;
+	onScreenFirst: boolean;
+	deferred: readonly DeferredChild[];
 }
 
 function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
@@ -143,6 +147,13 @@ function layoutComponent(
 	if (node.type === "scroll") {
 		const previousScrollTop = node.state.scrollTop;
 		const contentWidth = node.state.getContentWidth(safeWidth);
+		if (context.onScreenFirst && node.state.primary && height !== undefined) {
+			const content = node.state.renderOnScreenFirst?.(contentWidth, Math.max(0, Math.floor(height)));
+			if (content) {
+				context.deferred = content.deferred;
+				context.renderCache.set(node.component, new Map([[contentWidth, content.lines]]));
+			}
+		}
 		const childBox = layoutComponent(
 			context,
 			node.component,
@@ -394,6 +405,9 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
  * `render()`. Pass it only when no component changed since that frame, e.g. when only a scroll
  * position moved: the frame then costs O(viewport) instead of re-rendering the whole scrollable
  * document. Each frame keeps only the output it used, so reuse never accumulates across frames.
+ *
+ * With `onScreenFirst`, a change to most of the primary scroll view's document renders only the rows around the
+ * screen. `scrollContentLines` then holds blank rows for the children in `deferred`, and the caller renders those later.
  */
 export function renderLayoutFrame(
 	root: Component,
@@ -401,6 +415,7 @@ export function renderLayoutFrame(
 	height: number,
 	requestRender: () => void,
 	reusableOutput?: LayoutRenderCache,
+	onScreenFirst = false,
 ): LayoutFrame {
 	const safeWidth = Math.max(1, Math.floor(width));
 	const safeHeight = Math.max(1, Math.floor(height));
@@ -411,6 +426,8 @@ export function renderLayoutFrame(
 		reusableOutput,
 		requestRender,
 		primaryScrollView: undefined,
+		onScreenFirst,
+		deferred: [],
 	};
 	const rootBox = layoutComponent(context, root, 0, 0, safeWidth, safeHeight, {
 		x: 0,
@@ -426,6 +443,7 @@ export function renderLayoutFrame(
 		height: safeHeight,
 		lines,
 		...(context.primaryScrollView === undefined ? {} : { primaryScrollView: context.primaryScrollView }),
+		deferred: context.deferred,
 		renderCache,
 	};
 }

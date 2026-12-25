@@ -584,6 +584,35 @@ describe("ToolExecutionComponent parity", () => {
 		expect(renderCalls - callsBefore).toBe(2);
 	});
 
+	test("runs the renderers once at the next render after expanding or invalidating", () => {
+		const expandedCalls: boolean[] = [];
+		const definition: ToolDefinition = {
+			...createBaseToolDefinition(),
+			renderCall: () => new Text("call", 0, 0),
+			renderResult: (_result, { expanded }) => {
+				expandedCalls.push(expanded);
+				return new Text(expanded ? "all output" : "preview", 0, 0);
+			},
+		};
+		const component = new ToolExecutionComponent("custom_tool", "id", {}, {}, definition, createFakeTui(), ".");
+		component.updateResult({ content: [{ type: "text", text: "output" }], isError: false });
+		component.render(80);
+		expandedCalls.length = 0;
+
+		component.setExpanded(true);
+		component.setExpanded(false);
+		component.setExpanded(true);
+		expect(expandedCalls).toEqual([]);
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("all output");
+		expect(expandedCalls).toEqual([true]);
+
+		component.invalidate();
+		component.setExpanded(false);
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("preview");
+		component.render(80);
+		expect(expandedCalls).toEqual([true, false]);
+	});
+
 	test("trims trailing blank display lines from read results", () => {
 		const component = new ToolExecutionComponent(
 			"read",

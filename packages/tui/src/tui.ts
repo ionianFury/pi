@@ -378,11 +378,23 @@ const RENDER_CHILD_LINES = Symbol("renderChildLines");
 /** Container's method that returns the child lines of its last render, see getRenderedChildLines. */
 const RENDERED_CHILD_LINES = Symbol("renderedChildLines");
 
+/** Container's method behind renderOnScreenFirst. */
+const RENDER_ON_SCREEN_FIRST = Symbol("renderOnScreenFirst");
+
 /**
  * One child's output in a container's {@link ChildLines}: the lines a component rendered, or the child lines of a
  * nested plain container, which are not joined on their own.
  */
-type ChildEntry = { kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: ChildLines };
+type ChildEntry =
+	| { kind: "lines"; lines: readonly string[] }
+	| { kind: "nested"; childLines: ChildLines }
+	| DeferredEntry;
+
+/**
+ * Stands for a child put off by renderOnScreenFirst: `height` blank rows, as many as the child had before. `rendered`
+ * is set once the child was rendered in the background, so the next frame can take its output at no cost.
+ */
+type DeferredEntry = { kind: "deferred"; height: number; rendered: boolean };
 
 /**
  * Child output of a container, kept across frames. The lines are joined only when asked for (joinLines()): a plain
@@ -396,6 +408,8 @@ export class ChildLines {
 	readonly entries: ChildEntry[];
 	/** Number of lines. */
 	readonly height: number;
+	/** Whether some children are put off, so their rows are blank and their heights estimates. See renderOnScreenFirst. */
+	readonly hasDeferred: boolean;
 	private joined: readonly string[] | undefined;
 
 	constructor(width: number, children: readonly Component[], entries: ChildEntry[]) {
@@ -403,8 +417,28 @@ export class ChildLines {
 		this.children = children;
 		this.entries = entries;
 		let height = 0;
-		for (const entry of entries) height += entryHeight(entry);
+		let hasDeferred = false;
+		for (const entry of entries) {
+			height += entryHeight(entry);
+			hasDeferred ||= entry.kind === "deferred" || (entry.kind === "nested" && entry.childLines.hasDeferred);
+		}
 		this.height = height;
+		this.hasDeferred = hasDeferred;
+	}
+
+	/** Whether a child put off lies in the rows from `from` up to `to`. */
+	hasDeferredRows(from: number, to: number): boolean {
+		if (!this.hasDeferred) return false;
+		let row = 0;
+		for (const entry of this.entries) {
+			const end = row + entryHeight(entry);
+			if (row < to && end > from) {
+				if (entry.kind === "deferred") return true;
+				if (entry.kind === "nested" && entry.childLines.hasDeferredRows(from - row, to - row)) return true;
+			}
+			row = end;
+		}
+		return false;
 	}
 
 	/** The children's lines as one array. The first call copies every line, through nested containers; later calls return the same array. */
@@ -417,9 +451,12 @@ export class ChildLines {
 		return this.joined;
 	}
 
-	/** The place `row` shows, kept in a form that finds it again in these children's lines at another width. */
+	/**
+	 * The place `row` shows, kept in a form that finds it again in these children's lines at another width. Undefined
+	 * past the last row and in a child put off.
+	 */
 	anchorAt(row: number): ChildLinesAnchor | undefined {
-		const path: number[] = [];
+		const path: ChildLinesAnchorStep[] = [];
 		let current: ChildLines = this;
 		let offset = row;
 		while (true) {
@@ -429,8 +466,8 @@ export class ChildLines {
 				index++;
 			}
 			const entry = current.entries[index];
-			if (!entry) return undefined;
-			path.push(index);
+			if (!entry || entry.kind === "deferred") return undefined;
+			path.push({ index, component: current.children[index]!, row: offset });
 			if (entry.kind === "nested") {
 				current = entry.childLines;
 				continue;
@@ -444,34 +481,37 @@ export class ChildLines {
 					blankRowsAbove++;
 				place = { kind: "blank", blankRowsAbove };
 			}
-			return { path, component: current.children[index]!, textBefore, place };
+			return { path, textBefore, place, linesFrom: entry.lines.slice(offset) };
 		}
 	}
 
-	/** The row that shows `anchor` in these lines. Undefined when another component is at the anchor's path. */
+	/**
+	 * The row that shows `anchor` in these lines. Where a component on the way was replaced, such as the content of a
+	 * message rebuilt for a new theme, the same number of rows into the last one still there. Undefined when the
+	 * outermost one is gone.
+	 */
 	rowOf(anchor: ChildLinesAnchor): number | undefined {
-		const found = followPath(this, anchor.path, anchor.component);
-		if (!found) return undefined;
-		const { lines } = found;
-		let index = 0;
-		let count = 0;
-		if (anchor.place.kind === "text") {
-			// The row holding the first character after the text above.
-			while (index < lines.length && count + countText(lines[index]!) <= anchor.textBefore) {
-				count += countText(lines[index]!);
-				index++;
-			}
-		} else {
-			// The first row after the text above, then as many blank rows on as were above the anchor.
-			while (index < lines.length && count < anchor.textBefore) count += countText(lines[index++]!);
-			for (let blank = 0; blank < anchor.place.blankRowsAbove && index + 1 < lines.length; blank++) {
-				if (countText(lines[index + 1]!) > 0) break;
-				index++;
-			}
+		let current: ChildLines = this;
+		let start = 0;
+		let row: number | undefined;
+		for (const step of anchor.path) {
+			const entry = current.entries[step.index];
+			if (!entry || current.children[step.index] !== step.component) return row;
+			for (let previous = 0; previous < step.index; previous++) start += entryHeight(current.entries[previous]!);
+			if (entry.kind === "lines") return start + anchoredLine(entry.lines, anchor);
+			row = start + Math.min(step.row, Math.max(0, entryHeight(entry) - 1));
+			if (entry.kind === "deferred") return row;
+			current = entry.childLines;
 		}
-		// Text cut off at this width (code blocks, tool output) can leave less text than was above the anchor.
-		return found.row + Math.min(index, Math.max(0, lines.length - 1));
+		return row;
 	}
+}
+
+/** One level on the way to an anchor: a child, and the anchor's row inside it. */
+interface ChildLinesAnchorStep {
+	readonly index: number;
+	readonly component: Component;
+	readonly row: number;
 }
 
 /**
@@ -480,8 +520,7 @@ export class ChildLines {
  * not change.
  */
 export interface ChildLinesAnchor {
-	readonly path: readonly number[];
-	readonly component: Component;
+	readonly path: readonly ChildLinesAnchorStep[];
 	/** Visible characters of the leaf child above the place, see countText. */
 	readonly textBefore: number;
 	/**
@@ -489,30 +528,34 @@ export interface ChildLinesAnchor {
 	 * paragraphs, is found as the first row after the text above it, plus the blank rows that were above it.
 	 */
 	readonly place: { readonly kind: "text" } | { readonly kind: "blank"; readonly blankRowsAbove: number };
+	/** The leaf child's lines from the place to its end, see anchoredLine. */
+	readonly linesFrom: readonly string[];
 }
 
-/** The first row and lines of the leaf child at `path`, when it is `component`. */
-function followPath(
-	childLines: ChildLines,
-	path: readonly number[],
-	component: Component,
-): { row: number; lines: readonly string[] } | undefined {
-	let current = childLines;
-	let row = 0;
-	for (let depth = 0; depth < path.length; depth++) {
-		const index = path[depth]!;
-		const entry = current.entries[index];
-		if (!entry) return undefined;
-		for (let previous = 0; previous < index; previous++) row += entryHeight(current.entries[previous]!);
-		if (depth === path.length - 1) {
-			return entry.kind === "lines" && current.children[index] === component
-				? { row, lines: entry.lines }
-				: undefined;
+/** The index of the leaf child's line that shows `anchor`. */
+function anchoredLine(lines: readonly string[], anchor: ChildLinesAnchor): number {
+	// Unchanged down to the end, so the change was above the place, and the text above does not lead to it: a collapsed
+	// tool row shows a part of its output, and the rows below that part come after all of it once expanded.
+	const fromEnd = lines.length - anchor.linesFrom.length;
+	if (fromEnd >= 0 && anchor.linesFrom.every((line, index) => line === lines[fromEnd + index])) return fromEnd;
+	let index = 0;
+	let count = 0;
+	if (anchor.place.kind === "text") {
+		// The row holding the first character after the text above.
+		while (index < lines.length && count + countText(lines[index]!) <= anchor.textBefore) {
+			count += countText(lines[index]!);
+			index++;
 		}
-		if (entry.kind !== "nested") return undefined;
-		current = entry.childLines;
+	} else {
+		// The first row after the text above, then as many blank rows on as were above the anchor.
+		while (index < lines.length && count < anchor.textBefore) count += countText(lines[index++]!);
+		for (let blank = 0; blank < anchor.place.blankRowsAbove && index + 1 < lines.length; blank++) {
+			if (countText(lines[index + 1]!) > 0) break;
+			index++;
+		}
 	}
-	return undefined;
+	// Text cut off at this width (code blocks, tool output) can leave less text than was above the anchor.
+	return Math.min(index, Math.max(0, lines.length - 1));
 }
 
 /**
@@ -534,7 +577,14 @@ function countText(line: string): number {
 }
 
 function entryHeight(entry: ChildEntry): number {
-	return entry.kind === "lines" ? entry.lines.length : entry.childLines.height;
+	switch (entry.kind) {
+		case "lines":
+			return entry.lines.length;
+		case "nested":
+			return entry.childLines.height;
+		case "deferred":
+			return entry.height;
+	}
 }
 
 /** Copy the lines of `entries` into `into` from `at` on, through nested containers; returns the next index. */
@@ -542,6 +592,10 @@ function appendEntries(entries: readonly ChildEntry[], into: string[], at: numbe
 	for (const entry of entries) {
 		if (entry.kind === "nested") {
 			at = appendEntries(entry.childLines.entries, into, at);
+			continue;
+		}
+		if (entry.kind === "deferred") {
+			for (let index = 0; index < entry.height; index++) into[at++] = "";
 			continue;
 		}
 		const part = entry.lines;
@@ -588,12 +642,13 @@ export function getRenderedChildLines(component: Component): ChildLines | undefi
  * containers of a long transcript are unchanged in a frame. A child that returns a new array with
  * the same lines replaces its entry in `previous.entries`, so the next frame compares it by identity
  * instead of line by line. A nested plain container is kept as its own child lines, unchanged while
- * it returns the same ones.
+ * it returns the same ones. With `renderedEntries` the children are not rendered: it holds their output.
  */
 export function renderChildLines(
 	children: readonly Component[],
 	width: number,
 	previous: ChildLines | undefined,
+	renderedEntries?: readonly ChildEntry[],
 ): ChildLines {
 	const count = children.length;
 	const reusable = previous?.width === width && previous.children.length === count ? previous : undefined;
@@ -601,11 +656,9 @@ export function renderChildLines(
 	let entries: ChildEntry[] | undefined = reusable ? undefined : [];
 	for (let index = 0; index < count; index++) {
 		const child = children[index]!;
-		const entry = renderEntry(
-			child,
-			width,
-			reusable?.children[index] === child ? reusable.entries[index] : undefined,
-		);
+		const entry =
+			renderedEntries?.[index] ??
+			renderEntry(child, width, reusable?.children[index] === child ? reusable.entries[index] : undefined);
 		if (entries) {
 			entries.push(entry);
 			continue;
@@ -630,14 +683,55 @@ export function renderChildLines(
 
 /** Render one child into an entry, returning `previous` when its output is the same object as then. */
 function renderEntry(child: Component, width: number, previous: ChildEntry | undefined): ChildEntry {
-	if (isPlainContainer(child)) {
-		const childLines = child[RENDER_CHILD_LINES](width);
-		return previous?.kind === "nested" && previous.childLines === childLines
-			? previous
-			: { kind: "nested", childLines };
-	}
+	if (isPlainContainer(child)) return nestedEntry(child[RENDER_CHILD_LINES](width), previous);
 	const lines = child.render(width);
 	return previous?.kind === "lines" && previous.lines === lines ? previous : { kind: "lines", lines };
+}
+
+function nestedEntry(childLines: ChildLines, previous: ChildEntry | undefined): ChildEntry {
+	return previous?.kind === "nested" && previous.childLines === childLines ? previous : { kind: "nested", childLines };
+}
+
+/** A child of a scrolled document that renderOnScreenFirst put off. */
+export interface DeferredChild {
+	readonly container: Container;
+	readonly index: number;
+	readonly component: Component;
+	readonly width: number;
+	readonly entry: DeferredEntry;
+}
+
+/** A document's lines from renderOnScreenFirst, with blank rows for the children put off, nearest to the screen first. */
+export interface OnScreenFirstLines {
+	readonly lines: readonly string[];
+	readonly deferred: readonly DeferredChild[];
+}
+
+/** Render a child put off, so the next frame finds its output in the component's cache. */
+export function renderDeferredChild({ container, index, component, width, entry }: DeferredChild): void {
+	// Removed since, e.g. by a session switch.
+	if (container.children[index] !== component) return;
+	renderEntry(component, width, undefined);
+	entry.rendered = true;
+}
+
+/**
+ * Render a scrolled document after a change to most of it (new width, invalidate(), markChildrenChanged()) with the
+ * rows around the screen only: `screenHeight` rows from the anchor on, or the last ones without `findAnchor`, and as
+ * many again on the sides that can be scrolled to. The other changed children are put off and returned, nearest first;
+ * until they are rendered (renderDeferredChild), blank rows stand in for them.
+ *
+ * The document has to be a plain container of plain containers (the sections of a chat); a section's children are put
+ * off as a whole. Returns undefined, having rendered nothing, for any other document, when nothing changed that way,
+ * and when the anchor is gone: the document then has to be rendered in full.
+ */
+export function renderOnScreenFirst(
+	document: Component,
+	width: number,
+	screenHeight: number,
+	findAnchor: (() => ChildLinesAnchor | undefined) | undefined,
+): OnScreenFirstLines | undefined {
+	return isPlainContainer(document) ? document[RENDER_ON_SCREEN_FIRST](width, screenHeight, findAnchor) : undefined;
 }
 
 /** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
@@ -662,6 +756,8 @@ export function dispatchMouseToChildLines(
 export class Container implements Component {
 	children: Component[] = [];
 	private childLines?: ChildLines;
+	/** Set by invalidate() and markChildrenChanged() until the next render. */
+	private childrenChanged = false;
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -679,9 +775,18 @@ export class Container implements Component {
 	}
 
 	invalidate(): void {
+		this.childrenChanged = true;
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
+	}
+
+	/**
+	 * Call after changing most children at once, such as expanding every tool result. A fullscreen transcript then
+	 * draws the children on screen first and the others in the background. Changes to single children need no call.
+	 */
+	markChildrenChanged(): void {
+		this.childrenChanged = true;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
@@ -705,8 +810,85 @@ export class Container implements Component {
 	 * it is not public and no subclass method can take its place by name.
 	 */
 	[RENDER_CHILD_LINES](width: number): ChildLines {
+		this.childrenChanged = false;
 		this.childLines = renderChildLines(this.children, width, this.childLines);
 		return this.childLines;
+	}
+
+	/** See renderOnScreenFirst. */
+	[RENDER_ON_SCREEN_FIRST](
+		width: number,
+		screenHeight: number,
+		findAnchor: (() => ChildLinesAnchor | undefined) | undefined,
+	): OnScreenFirstLines | undefined {
+		if (!this.children.every(isPlainContainer)) return undefined;
+		const sections = this.children;
+		const allChanged = (section: Container) => section.childrenChanged || section.childLines?.width !== width;
+		if (!sections.some((section) => allChanged(section) || section.childLines?.hasDeferred)) return undefined;
+		const anchorPath = findAnchor?.()?.path;
+		if (findAnchor && !anchorPath) return undefined;
+
+		type Unit = Omit<DeferredChild, "entry"> & { changed: boolean; previous?: ChildEntry; entry?: ChildEntry };
+		const unitsBySection = sections.map((container): Unit[] => {
+			const changed = allChanged(container);
+			const previous = container.childLines;
+			return container.children.map((component, index) => ({
+				container,
+				index,
+				component,
+				width,
+				changed,
+				previous: previous?.children[index] === component ? previous.entries[index] : undefined,
+			}));
+		});
+		const units = unitsBySection.flat();
+		let start = units.length;
+		if (anchorPath) {
+			const [sectionStep, unitStep] = anchorPath;
+			const unit = unitStep && unitsBySection[sectionStep!.index]?.[unitStep.index];
+			if (!unit || unit.component !== unitStep.component) return undefined;
+			start = units.indexOf(unit);
+		}
+
+		const render = (unit: Unit): number => {
+			unit.entry ??= renderEntry(unit.component, width, unit.previous);
+			return entryHeight(unit.entry);
+		};
+		// Everything not part of the change is rendered as in any other frame.
+		for (const unit of units) {
+			if (!unit.changed && (unit.previous?.kind !== "deferred" || unit.previous.rendered)) render(unit);
+		}
+		// Outward from the screen. The anchor's own rows are not counted, as its place in them may move. Too few rows
+		// below the anchor to fill the screen bring rows above it into view.
+		if (start < units.length) render(units[start]!);
+		let rowsBelow = 0;
+		let below = start + 1;
+		for (; below < units.length && rowsBelow < 2 * screenHeight; below++) rowsBelow += render(units[below]!);
+		let rowsAbove = screenHeight + Math.max(0, screenHeight - rowsBelow);
+		let above = start - 1;
+		for (; above >= 0 && rowsAbove > 0; above--) rowsAbove -= render(units[above]!);
+
+		const deferred: DeferredChild[] = [];
+		for (const unit of [...units.slice(0, above + 1).reverse(), ...units.slice(below)]) {
+			if (unit.entry) continue;
+			const { container, index, component, changed, previous } = unit;
+			const entry: DeferredEntry =
+				previous?.kind === "deferred" && !changed
+					? previous
+					: { kind: "deferred", height: previous ? entryHeight(previous) : 1, rendered: false };
+			unit.entry = entry;
+			deferred.push({ container, index, component, width, entry });
+		}
+
+		const entries = sections.map((section, index) => {
+			const own = unitsBySection[index]!.map((unit) => unit.entry!);
+			section.childrenChanged = false;
+			section.childLines = renderChildLines(section.children, width, section.childLines, own);
+			return nestedEntry(section.childLines, this.childLines?.entries[index]);
+		});
+		this.childrenChanged = false;
+		this.childLines = renderChildLines(sections, width, this.childLines, entries);
+		return { lines: this.childLines.joinLines(), deferred };
 	}
 
 	/** The child lines of the last render, read by getRenderedChildLines. */

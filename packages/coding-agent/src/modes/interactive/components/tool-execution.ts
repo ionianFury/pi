@@ -56,8 +56,8 @@ export class ToolExecutionComponent extends Container {
 	private cwd: string;
 	private executionStarted = false;
 	private argsComplete = false;
-	/** `updateArgs()` ran since the last display update; the next render applies it. */
-	private argsPending = false;
+	/** The display is out of date after `updateArgs()`, `setExpanded()` or `invalidate()`; the next render updates it. */
+	private displayPending = false;
 	private result?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError: boolean;
@@ -179,7 +179,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	updateArgs(args: any): void {
 		this.args = args;
-		this.argsPending = true;
+		this.displayPending = true;
 		this.ui.requestRender();
 	}
 
@@ -210,9 +210,10 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	/** Applied at the next render, so expanding every tool of a long transcript does not rebuild the ones off screen first. */
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
-		this.updateDisplay();
+		this.displayPending = true;
 	}
 
 	setOutputPad(outputPad: number): void {
@@ -232,11 +233,11 @@ export class ToolExecutionComponent extends Container {
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateDisplay();
+		this.displayPending = true;
 	}
 
 	override render(width: number): readonly string[] {
-		if (this.argsPending) this.updateDisplay();
+		if (this.displayPending) this.updateDisplay();
 		if (this.hideComponent) {
 			this.selfLines = undefined;
 			return [];
@@ -286,7 +287,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
-		this.argsPending = false;
+		this.displayPending = false;
 		const bgFn = this.isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
 			: this.result?.isError
